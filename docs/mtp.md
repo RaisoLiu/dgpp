@@ -58,6 +58,16 @@ every tap. Select the feature the draft checkpoint was trained on.
 For the IncoAI Qwen4 draft the tap IDs are 19, 23, 27, 31 and 35, so the
 mixed inputs come from layers 20, 24, 28, 32 and 36.
 
+Both published Qwen4-35B-A3B drafts need the mixed input. The table counts
+the tokens a pass emits with all seven drafts verified, on 32 prompts of each
+set decoded greedily with thinking on. RadixArk publishes 5.800 and 4.933 for
+its draft on the full sets.
+
+| Draft and target | GSM8K, mix | GSM8K, mean | HumanEval, mix | HumanEval, mean |
+|---|---:|---:|---:|---:|
+| IncoAI on Qwen's FP8 release | 5.783 | 4.134 | 5.006 | 3.547 |
+| RadixArk on its NVFP4 release | 5.849 | 3.830 | 4.624 | 3.396 |
+
 A target can reject every proposed token and still produce a correct
 transcript. The `qwen_dflash2_test` fixture therefore compares the eager
 tap rows with the CPU hyper-connection reference and the projection with

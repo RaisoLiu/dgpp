@@ -83,12 +83,13 @@ pool is 11.9 GiB.
 
 [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
 is a block drafter for this target: five decoder layers with a 2,048-token
-window that read the target's residual and propose a block of seven tokens
-from one anchor. Its config sets `is_causal`, so a row of the block reads the rows
+window that read the gated input of the attention layer behind each of five
+taps (`engine.dflash_attention_mix`) and propose a block of seven tokens from
+one anchor. Its config sets `is_causal`, so a row of the block reads the rows
 before it and itself. The Qwen block forward passes that to the split-key
 block attention, which already has the causal form for the DSpark draft. The
-templates ship the checkpoint's own MTP layer as the draft. The drafter is an
-option on the command line, and the model card has its measurements.
+FP8 templates ship the checkpoint's own MTP layer as the draft. The drafter is
+an option there, and the model card has its keys and measurements.
 
 ## The optional expert re-encode
 

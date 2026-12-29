@@ -146,14 +146,28 @@ that wants the trade sets both to `true` in the file.
 [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
 is a block drafter for this model. It proposes seven tokens from one anchor
 and the engine verifies them in the next pass, so the answers are those of
-plain decoding. `--dflash-model incoai/Qwen4-35B-A3B-DFlash2 --mtp-schedule`
-runs it in place of the checkpoint's draft layer.
+plain decoding. It was trained on the gated input of the attention layer
+behind each of its five taps, which has a configuration key and no flag. To
+run it in place of the checkpoint's draft layer, set these keys in the
+template's `engine` object and leave `mtp_depth` out:
 
-In the earlier one-Spark comparison, a single request decoded at
-54.9–93.3 tokens/s across the five prompt classes with scheduled DFlash2,
-75.5–108.4 with the shipped draft layer and 51 without a draft. DFlash2
-matched the draft layer on math and trailed it on the other four classes.
-The drafter's rows have not been compared with its reference implementation.
+```json
+"mtp": false,
+"dflash_model": "incoai/Qwen4-35B-A3B-DFlash2",
+"dflash_attention_mix": true,
+"mtp_schedule": true
+```
+
+With the default feature, the mean of the residual streams, the drafter still
+runs and the answers are the same, but a pass emits fewer tokens: 4.134 in
+place of 5.783 on GSM8K and 3.547 in place of 5.006 on HumanEval
+([feature checks](../mtp.md#dflash2-feature-checks)).
+
+On one Spark, a single request decoded at 65.5–151.8 tokens/s across the five
+prompt classes with the mix, 58.1–97.8 with the default feature and 73.6–100.6
+with the shipped draft layer. With the mix the drafter leads the draft layer on
+code, JSON and math and trails it on prose and chat. Its rows have not been
+compared with its reference implementation.
 
 ## Validation
 
