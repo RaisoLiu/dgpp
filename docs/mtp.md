@@ -405,8 +405,8 @@ pass, transcripts identical 4/4; the drafter recipes ship `fp8`.
 
 The scheduled verify depth (`engine.mtp_schedule`, the README's engine keys; DeepSeek-V4.1-Flash's confidence head introduced it)
 takes the block drafter too since 2026-10-05: the selector walk writes each
-draft's confidence (the chosen candidate's softmax mass at the walk's
-temperature, as a logit) beside the drafts, and a greedy slot verifies only
+draft's confidence (the top candidate's softmax mass among the 16
+at the walk's temperature, as a logit) beside the drafts, and a greedy slot verifies only
 the leading drafts whose survival justifies another row — 1, 3, 5 or 7 of
 the block — through the same reduced-depth variants; sampled slots hold the
 whole block. The cost model from the 2026-10-05 traces: 2.0 ms a row over a

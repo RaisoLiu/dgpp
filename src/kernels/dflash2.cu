@@ -710,7 +710,8 @@ __global__ void selector_kernel(
       int best = 0;
       for (int c = 1; c < k; ++c)
         if (sc[prev * k + c] > sc[prev * k + best]) best = c;
-      float den = 0.0f;  // the sampled step's softmax denominator (the confidence reads it too)
+      float den = 0.0f;    // the sampled step's softmax denominator
+      float whole = 0.0f;  // the same over all k candidates: the confidence reads it
       if (sampled) {
         // softmax(scores / T) over the step's k candidates (fp32, the max
         // subtracted), the inverse-CDF walk in fp64 on the draft stream's
@@ -721,6 +722,7 @@ __global__ void selector_kernel(
           ex[c] = expf(__fsub_rn(__fdiv_rn(sc[prev * k + c], T), mx));
           den = __fadd_rn(den, ex[c]);
         }
+        whole = den;
         // The request's truncation on the proposal too (the MTP draft's
         // convention: the draft's final set after top-k, top-p and min-p):
         // a draw from the tail the target's final set excludes could only
@@ -790,18 +792,17 @@ __global__ void selector_kernel(
         if (proposal_host != nullptr) proposal_host[l].n = 0;
       }
       if (conf != nullptr) {
-        // The chosen candidate's softmax mass at the walk's temperature
-        // (the drawn walk's ex[] stand; the argmax walk's at 1), as a logit.
-        float q;
-        if (sampled) {
-          q = __fdiv_rn(ex[best], den);
-        } else {
+        // The top candidate's softmax mass among the k at the walk's
+        // temperature (1 for the argmax walk), as a logit. Never the drawn
+        // token's mass: the schedule decides by this value whether to test the
+        // draft, and a choice that sees the draw it tests bends the output
+        // distribution. Nor the mass after the request's truncation, which is
+        // 1 wherever the top candidate alone reaches top-p.
+        if (!sampled) {
           const float mx = sc[prev * k + best];
-          float d = 0.0f;
-          for (int c = 0; c < k; ++c) d = __fadd_rn(d, expf(__fsub_rn(sc[prev * k + c], mx)));
-          q = __fdiv_rn(1.0f, d);
+          for (int c = 0; c < k; ++c) whole = __fadd_rn(whole, expf(__fsub_rn(sc[prev * k + c], mx)));
         }
-        q = fminf(fmaxf(q, 1e-6f), 1.0f - 1e-6f);
+        const float q = fminf(fmaxf(__fdiv_rn(1.0f, whole), 1e-6f), 1.0f - 1e-6f);
         // The host's calibration of that logit against measured acceptance
         // (bias 0 and slope 1: the logit itself).
         conf[l] = fminf(fmaxf(conf_bias + conf_slope * logf(q / (1.0f - q)), -30.0f), 30.0f);
@@ -914,13 +915,14 @@ __global__ void selector_walk_kernel(Dflash2SelectorSlots slots, const float* __
     int best = 0;
     for (int c = 1; c < k; ++c)
       if (sc[prev * k + c] > sc[prev * k + best]) best = c;
-    float den = 0.0f;
+    float den = 0.0f, whole = 0.0f;
     if (sampled) {
       const float mx = __fdiv_rn(sc[prev * k + best], T);
       for (int c = 0; c < k; ++c) {
         ex[c] = expf(__fsub_rn(__fdiv_rn(sc[prev * k + c], T), mx));
         den = __fadd_rn(den, ex[c]);
       }
+      whole = den;
       if (spec->top_k > 0 || spec->top_p < 1.0f || spec->min_p > 0.0f) {
         int order[64];
         for (int c = 0; c < k; ++c) order[c] = c;
@@ -981,16 +983,11 @@ __global__ void selector_walk_kernel(Dflash2SelectorSlots slots, const float* __
       if (proposal_host != nullptr) proposal_host[l].n = 0;
     }
     if (conf != nullptr) {
-      float qm;
-      if (sampled) {
-        qm = __fdiv_rn(ex[best], den);
-      } else {
+      if (!sampled) {
         const float mx = sc[prev * k + best];
-        float d = 0.0f;
-        for (int c = 0; c < k; ++c) d = __fadd_rn(d, expf(__fsub_rn(sc[prev * k + c], mx)));
-        qm = __fdiv_rn(1.0f, d);
+        for (int c = 0; c < k; ++c) whole = __fadd_rn(whole, expf(__fsub_rn(sc[prev * k + c], mx)));
       }
-      qm = fminf(fmaxf(qm, 1e-6f), 1.0f - 1e-6f);
+      const float qm = fminf(fmaxf(__fdiv_rn(1.0f, whole), 1e-6f), 1.0f - 1e-6f);
       conf[l] = fminf(fmaxf(conf_bias + conf_slope * logf(qm / (1.0f - qm)), -30.0f), 30.0f);
     }
     S.tokens[l] = lid[best];

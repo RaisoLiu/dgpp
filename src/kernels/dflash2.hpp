@@ -138,10 +138,13 @@ void dflash2_topk_f32(const float* logits, int32_t* ids, float* scores, int64_t 
 // the walk is the argmax and no proposal is written.
 //
 // `conf` (optional, [steps]): the selector's confidence per step as an
-// acceptance logit — logit of the chosen candidate's softmax mass at the
-// walk's temperature (1 for the argmax walk, the draft temperature for a
-// drawn one), clamped to [-30, 30] — the scheduled verify depth's input
-// (engine/verify_schedule.hpp), as the MTP draft pick's own probability is.
+// acceptance logit — logit of the top candidate's softmax mass among the k at
+// the walk's temperature (1 for the argmax walk, whose choice it is; the draft
+// temperature for a drawn one, before the request's truncation), clamped to
+// [-30, 30] — the scheduled verify depth's input (engine/verify_schedule.hpp).
+// A drawn step reports the top candidate's mass and not its draw's: the
+// schedule leaves drafts untested by it, and a rule that sees a draw before
+// testing it changes the distribution of the output.
 //
 // A target whose head is capped (cap * tanh(x / cap), Inkling 2's 30) hands
 // the walk its uncapped logits, and the checkpoint names where the cap goes:

@@ -657,6 +657,52 @@ DGPP_TEST(dflash2_selector_sampled_walk_proposes_its_draw) {
       prev = chosen;
     }
   }
+  // A drawn step's confidence is its top candidate's mass among the k, before
+  // the request's truncation and whatever was drawn: the schedule decides by it
+  // which draws are tested, so a confidence that followed the draw would bend
+  // the output's distribution.
+  {
+    DevBuf dconf(steps * 4);
+    bool drew_another = false, truncated = false;
+    float first = 0.0f;
+    for (uint64_t seed = 1; seed <= 24; ++seed) {
+      dgpp::SampleSpec spec{};
+      spec.temperature = 1.0f;
+      spec.seed = seed;
+      spec.top_p = 0.9f;
+      dspec.upload(&spec, sizeof(spec));
+      dgpp::dflash2_selector_walk(ci32(di), cf32(du), cf32(dh), cb16(dp), cb16(ds), ci64(da),
+                                  i32(dt), steps, k, rank, s, ci64(dpos),
+                                  static_cast<const dgpp::SampleSpec*>(dspec.p),
+                                  static_cast<dgpp::DraftProposal*>(dprop.p), hprop, f32(dconf));
+      DGPP_CUDA_OK(cudaStreamSynchronize(s));
+      std::vector<float> conf(steps);
+      dconf.download(conf.data(), conf.size() * 4);
+      std::vector<dgpp::DraftProposal> dp2(dgpp::kSampleProposalSlots);
+      dprop.download(dp2.data(), sizeof(dgpp::DraftProposal) * dgpp::kSampleProposalSlots);
+      if (seed == 1) first = conf[0];
+      require(conf[0] == first, "the first draft's confidence does not depend on the draw");
+      int prev = 0;
+      for (int l = 0; l < steps; ++l) {
+        std::vector<float> sc;
+        scores(l, prev, &sc);
+        const int top = static_cast<int>(std::max_element(sc.begin(), sc.end()) - sc.begin());
+        double den = 0.0;
+        for (int c = 0; c < k; ++c) den += std::exp(static_cast<double>(sc[c] - sc[top]));
+        const double q = std::min(std::max(1.0 / den, 1e-6), 1.0 - 1e-6);
+        const double want = std::min(std::max(std::log(q / (1.0 - q)), -30.0), 30.0);
+        require(std::fabs(conf[l] - want) < 2e-3 * std::max(1.0, std::fabs(want)),
+                "drawn step " + std::to_string(l) + ": confidence " + std::to_string(conf[l]) +
+                    " vs the top candidate's " + std::to_string(want));
+        truncated = truncated || dp2[l].mass[top] > 1.01 * q;
+        const int drawn = static_cast<int>(std::find(dp2[l].ids, dp2[l].ids + k, dp2[l].token) - dp2[l].ids);
+        drew_another = drew_another || drawn != top;
+        prev = drawn;
+      }
+    }
+    require(drew_another, "some draw is not the top candidate");
+    require(truncated, "some step's truncation raises the top candidate's mass");
+  }
   // Determinism and seed sensitivity.
   std::vector<int32_t> tok2, tok3;
   std::vector<dgpp::DraftProposal> p2, p3;
