@@ -164,6 +164,11 @@ void SharedExpertMoeLayer::enqueue(const uint16_t* hidden, uint16_t* out, int to
   shared_tail(hidden, out, tokens, stream);
 }
 
+void SharedExpertMoeLayer::set_shared_weights_once(bool enabled) {
+  const char* knob = std::getenv("DGPP_MOE_SHARED_MMA");
+  shared_weights_once_ = enabled && !(knob != nullptr && std::string(knob) == "off");
+}
+
 void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
                                   cudaStream_t stream, int table_slot, MoeTraceStaging* trace, const int64_t* positions) {
   if (tokens <= 0) return;
@@ -192,7 +197,11 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
   // caller requires row parity: the wide MMA tail reassociates the dots.
   constexpr int fused_rows = 8;
   const bool preserve_rows = preserve_fp8_decode_rows_ && w_.shared_fp8;
-  const bool fold = (tokens <= fused_rows || preserve_rows) && shared_side_ == nullptr;
+  // The weights-once tail at every decode row count: a row's chain is the
+  // same alone and in any batch.
+  const bool once = shared_weights_once_ && w_.shared_fp8 && shared_side_ == nullptr &&
+                    qwen_moe_shared_tail_mma_accepts(Hs, Ss, rs, cs, cfg_.top_k);
+  const bool fold = (tokens <= fused_rows || preserve_rows || once) && shared_side_ == nullptr;
   routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold, positions);
   // Preserve the small-row fused tail, including C1 MTP. Wider batches
   // use the dense interface (Lt for BF16, streaming MMA for FP8) so the
@@ -220,6 +229,14 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
   const float* contrib = routed_.decode_slot_down();
   const float* weights = routed_.decode_weights();
   const int top_k = routed_.config().top_k;
+  if (once) {
+    qwen_moe_shared_tail_decode_routed_fp8_mma(
+        hidden, static_cast<size_t>(H), w_.shared_fp8[0].payload, w_.shared_fp8[0].scales,
+        w_.shared_fp8[1].payload, w_.shared_fp8[1].scales, w_.shared_fp8[2].payload,
+        w_.shared_fp8[2].scales, w_.shared_gate, d_sact_, d_sw_, contrib, weights, top_k, out,
+        tokens, H, S, stream, rs, cs, positions);
+    return;
+  }
   if (w_.shared_fp8) {
     qwen_moe_shared_tail_decode_routed_fp8(hidden, static_cast<size_t>(H), w_.shared_fp8[0].payload,
                                            w_.shared_fp8[0].scales, w_.shared_fp8[1].payload, w_.shared_fp8[1].scales,

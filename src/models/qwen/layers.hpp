@@ -56,6 +56,9 @@ struct QwenGemmWorkspace {
   // mma_from_rows take the streaming tensor-core GEMM (0: never).
   int gemv_rows = 8;
   int mma_from_rows = 0;
+  // The decode forms measured on one rank at 2,048 wide: the residual mixers'
+  // and the shared expert's fp8 weights read once per eight rows.
+  bool tuned_decode = false;
   // The checkpoint's activation recipe on prefill rows (engine.prefill_activations
   // = native, 2026-10-15): the model's cell, true while the walk's rows are
   // prefill rows (set beside configure_gemm_rows; the layers hold a copy of
@@ -162,6 +165,8 @@ class QwenGrSite {
   // the dots in the chain.
   cudaStream_t gate_side_ = nullptr;
   cudaEvent_t gate_fork_ = nullptr, gate_join_ = nullptr;
+  // The FP8 decode rows on the weights-once pair (DGPP_QWEN_GR_MMA=off: never).
+  bool mma_rows_ = false;
   int fused_rows_max_ = 8;    // DGPP_QWEN_GR_FUSED=one keeps the scalar row alone
   bool gate_early_ = true;
   bool gate_side_only_ = false;  // DGPP_QWEN_GR_GATE_SIDE=side: the batched rows' side stream    // DGPP_QWEN_GR_GATE_SIDE=off puts both back in the chain

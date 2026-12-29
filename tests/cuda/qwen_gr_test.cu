@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -149,6 +150,96 @@ DGPP_TEST(qwen_gr_fp8_fused_forms_are_bitwise_the_fp8_chain) {
     const std::vector<uint16_t> x2 = download(dx2, x.size());
     require_bitwise("fp8 act_up_mix: x", x2.data(), x.data(), x2.size() * 2);
     std::printf("[ OK ] the fp8 fused GR forms are bitwise the fp8 chain at %d rows\n", rows);
+  }
+}
+
+// The weights-once pair (kernels/mma_tile.cuh) at the geometries it takes:
+// each stage against the GEMV pair on the same inputs, to the rounding, and
+// every row of a batch bit for bit its result alone. The counts stand on both
+// sides of the eight rows one block takes. Below eight the spare lanes still
+// carry weight rows, so a short launch is a case of its own.
+DGPP_TEST(qwen_gr_mma_pair_matches_the_gemv_pair_and_keeps_every_row) {
+  cudaStream_t st = test_stream();
+  constexpr int hc = 4;
+  constexpr double step = 1.0 / 128;  // one bf16 step
+  for (const auto& [hidden, rank] :
+       {std::pair<int, int>{2048, 256}, std::pair<int, int>{2560, 320}}) {
+    const int W = hc * hidden;
+    if (!dgpp::qwen_gr_mma_accepts(hc, hidden, rank))
+      throw std::runtime_error("the mma pair refuses a real geometry");
+    const std::vector<uint16_t> down =
+        random_bf16_normal(71, static_cast<int64_t>(rank) * W, 0.02f);
+    const std::vector<uint16_t> up = random_bf16_normal(72, static_cast<int64_t>(W) * rank, 0.2f);
+    const std::vector<uint16_t> inject =
+        random_bf16_normal(73, static_cast<int64_t>(hc) * W, 0.05f);
+    std::vector<uint8_t> down_p(down.size()), up_p(up.size());
+    std::vector<float> down_s(static_cast<size_t>(dgpp::fp8_quant::scale_rows(rank)) *
+                              dgpp::fp8_quant::scale_cols(W));
+    std::vector<float> up_s(static_cast<size_t>(dgpp::fp8_quant::scale_rows(W)) *
+                            dgpp::fp8_quant::scale_cols(rank));
+    dgpp::fp8_quant::encode_block128(down.data(), W, rank, W, down_p.data(), down_s.data(), 1);
+    dgpp::fp8_quant::encode_block128(up.data(), rank, W, rank, up_p.data(), up_s.data(), 1);
+    DevBuf ddp(down_p.size()), dds(down_s.size() * 4), dup(up_p.size()), dus(up_s.size() * 4),
+        dinj(inject.size() * 2);
+    ddp.upload(down_p.data(), down_p.size());
+    dds.upload(down_s.data(), down_s.size() * 4);
+    dup.upload(up_p.data(), up_p.size());
+    dus.upload(up_s.data(), up_s.size() * 4);
+    dinj.upload(inject.data(), inject.size() * 2);
+    for (const int rows : {1, 3, 8, 13}) {
+      const std::vector<uint16_t> rn =
+          random_bf16_normal(74 + rows, static_cast<int64_t>(rows) * W, 1.0f);
+      const size_t tn = static_cast<size_t>(rows) * rank, gn = static_cast<size_t>(rows) * hc,
+                   xn = static_cast<size_t>(rows) * hidden;
+      DevBuf drn(rn.size() * 2), dt(tn * 2), dg(gn * 4), dx(xn * 2), dt2(tn * 2), dg2(gn * 4),
+          dx2(xn * 2);
+      drn.upload(rn.data(), rn.size() * 2);
+      const auto down_mma = [&](int row0, int count, bool with_inject) {
+        dgpp::qwen_gr_down_inject_fp8_mma(
+            drn.as<uint16_t>() + static_cast<size_t>(row0) * W, ddp.as<uint8_t>(), dds.as<float>(),
+            dt2.p, rank, with_inject ? dinj.p : nullptr, with_inject ? dg2.as<float>() : nullptr,
+            hc, hidden, count, st);
+        DGPP_CUDA_OK(cudaStreamSynchronize(st));
+      };
+      const auto up_mma = [&](int row0,
+                              int count) {  // on the GEMV form's t, so a stage is judged alone
+        dgpp::qwen_gr_act_up_mix_fp8_mma(dt.as<uint16_t>() + static_cast<size_t>(row0) * rank, rank,
+                                         hc, dup.as<uint8_t>(), dus.as<float>(),
+                                         drn.as<uint16_t>() + static_cast<size_t>(row0) * W, dx2.p,
+                                         hidden, count, st);
+        DGPP_CUDA_OK(cudaStreamSynchronize(st));
+      };
+      dgpp::qwen_gr_down_inject_fp8(drn.p, ddp.as<uint8_t>(), dds.as<float>(), dt.p, rank, dinj.p,
+                                    dg.as<float>(), hc, hidden, rows, st);
+      dgpp::qwen_gr_act_up_mix_fp8(dt.p, rank, hc, dup.as<uint8_t>(), dus.as<float>(), drn.p, dx.p,
+                                   hidden, rows, st);
+      down_mma(0, rows, true);
+      up_mma(0, rows);
+      const std::vector<uint16_t> t = download(dt2, tn), x = download(dx2, xn);
+      std::vector<float> g(gn), g_gemv(gn);
+      dg2.download(g.data(), gn * 4);
+      dg.download(g_gemv.data(), gn * 4);
+      require_bf16("mma down: t", compare_bf16(t, download(dt, tn), 1), 1e-3, 1e-3);
+      require_rel("mma down: gates",
+                  compare_abs_rel(g.data(), g_gemv.data(), static_cast<long>(gn), step), step, 0);
+      require_bf16("mma up + mix: x", compare_bf16(x, download(dx, xn), 1), 1e-3, 1e-3);
+      down_mma(0, rows, false);
+      require_bitwise("mma down without inject: t", download(dt2, tn).data(), t.data(), tn * 2);
+      for (int row = 0; row < rows; ++row) {
+        down_mma(row, 1, true);
+        up_mma(row, 1);
+        std::vector<float> g_alone(hc);
+        dg2.download(g_alone.data(), hc * 4);
+        require_bitwise("mma down: a row alone", download(dt2, rank).data(),
+                        t.data() + static_cast<size_t>(row) * rank, rank * 2);
+        require_bitwise("mma gates: a row alone", g_alone.data(),
+                        g.data() + static_cast<size_t>(row) * hc, hc * 4);
+        require_bitwise("mma up + mix: a row alone", download(dx2, hidden).data(),
+                        x.data() + static_cast<size_t>(row) * hidden, hidden * 2);
+      }
+    }
+    std::printf("[ OK ] the weights-once GR pair at hidden %d, rank %d: 1, 3, 8 and 13 rows\n",
+                hidden, rank);
   }
 }
 

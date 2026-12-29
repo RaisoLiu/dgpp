@@ -131,4 +131,18 @@ void qwen_gr_down_inject_fp8(const void* rn, const uint8_t* down_p, const float*
                              int lowrank, const void* w_inject, float* gates, int hc, int hidden,
                              int64_t rows, cudaStream_t stream);
 
+// The down + inject and act_up + mix pair with the FP8 weights read once per
+// eight rows, on the tensor cores (mma_tile.cuh). The roundings are the pair
+// above's, the FP32 sums run in another order, so the two agree to a unit in
+// the last place and not bit for bit. A row's result does not depend on the
+// rows beside it, at any count. w_inject and gates may both be null (the
+// final mixer).
+bool qwen_gr_mma_accepts(int hc, int hidden, int lowrank);
+void qwen_gr_down_inject_fp8_mma(const void* rn, const uint8_t* down_p, const float* down_s,
+                                 void* t, int lowrank, const void* w_inject, float* gates, int hc,
+                                 int hidden, int rows, cudaStream_t stream);
+void qwen_gr_act_up_mix_fp8_mma(const void* t, int lowrank, int hc, const uint8_t* up_p,
+                                const float* up_s, const void* rn, void* x, int hidden, int rows,
+                                cudaStream_t stream);
+
 }  // namespace dgpp

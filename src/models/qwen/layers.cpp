@@ -298,6 +298,11 @@ QwenGrSite::QwenGrSite(const QwenGrResident& w, const QwenGemmWorkspace& gemm, i
   // more than the launch they save (54.3–54.4 against 53.5–53.6 ms a step).
   const char* nf_knob = std::getenv("DGPP_QWEN_GR_NORM_FOLD");
   norm_fold_ = nf_knob != nullptr && std::string(nf_knob) == "on";
+  // DGPP_QWEN_GR_MMA=off: the FP8 decode rows keep the GEMV forms (the A/B
+  // knob of the weights-once pair).
+  const char* mma_knob = std::getenv("DGPP_QWEN_GR_MMA");
+  mma_rows_ = g_.tuned_decode && qwen_gr_mma_accepts(hc_, hidden_, lowrank_) &&
+              !(mma_knob != nullptr && std::string(mma_knob) == "off");
   // The inject dots' side stream: lowest priority, so the chain's kernels
   // keep first claim on the SMs (the dots are one block per row and have a
   // whole branch plus a collective to hide under). Capture-safe: the fork
@@ -399,6 +404,23 @@ void QwenGrSite::mix_rows(uint16_t* r, uint16_t* x, int tokens, int row0, cudaSt
   const void* hc_norm = nf32 ? static_cast<const void*>(w_.hc_norm_f32) : static_cast<const void*>(w_.hc_norm);
   const bool pend = pending != nullptr && pending->y != nullptr;
   if (pend && pending->hc != hc_) throw std::invalid_argument("QwenGrSite: a pending combine of another width");
+  if (mma_rows_ && dense_fp8 && w_.down_fp8.scale_block_rows == 128 &&
+      w_.down_fp8.scale_block_cols == 128 && (decode || tokens <= 8)) {
+    // The weights read once per eight rows, at every decode row count (the
+    // dense sites' rule, QwenGemmWorkspace::mma_from_rows): one chain for a
+    // row alone and in a batch.
+    if (pend)
+      qwen_gr_combine_norm_bf16(r, pending->gates, pending->y, hc_norm, rn, tokens, hc_, hidden_,
+                                eps_, stream, nf32);
+    else
+      qwen_group_rmsnorm_bf16(r, hc_norm, rn, tokens, hc_, hidden_, eps_, stream, nf32);
+    qwen_gr_down_inject_fp8_mma(rn, w_.down_fp8.payload, w_.down_fp8.scales, t, lowrank_, w_.inject,
+                                w_.inject ? gates : nullptr, hc_, hidden_, tokens, stream);
+    gates_ready_ = w_.inject != nullptr;
+    qwen_gr_act_up_mix_fp8_mma(t, lowrank_, hc_, w_.up_fp8.payload, w_.up_fp8.scales, rn, x,
+                               hidden_, tokens, stream);
+    return;
+  }
   if (tokens <= fused_rows_max_ && fused_mix_) {
     // The one-row fused kernel normalizes R itself: the pending combine
     // lands first, as its own launch.

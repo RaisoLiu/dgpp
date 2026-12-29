@@ -16,6 +16,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -719,6 +720,101 @@ DGPP_TEST(qwen_moe_fp8_fused_tail_is_bitwise_the_fp8_chain) {
       require(std::memcmp(out3.data(), out4.data(), on * 2) == 0, "fp8 routed tail: out differs from the accumulate + tail chain");
       std::printf("[ OK ] the fp8 tail with the routed accumulation folded is bitwise the chain at %d rows\n", tokens);
     }
+  }
+}
+
+// The weights-once routed tail (kernels/mma_tile.cuh) at the geometries it
+// takes: against the GEMV tail on the same inputs, to the rounding, every row
+// of a batch bit for bit its result alone, and a padding row (a negative
+// position) written as zeros without moving the others. The counts stand on
+// both sides of the eight rows one block takes.
+DGPP_TEST(qwen_moe_fp8_mma_tail_matches_the_gemv_tail_and_keeps_every_row) {
+  cudaStream_t st = test_stream();
+  constexpr int K = 8;
+  constexpr double step = 1.0 / 128;  // one bf16 step
+  for (const auto& [H, S] : {std::pair<int, int>{2048, 512}, std::pair<int, int>{2560, 640}}) {
+    require(dgpp::qwen_moe_shared_tail_mma_accepts(H, S, 7, 7, K),
+            "the mma tail refuses a real geometry");
+    struct Matrix {
+      DevBuf payload, scales;
+      Matrix(uint64_t seed, int rows, int cols) {
+        const std::vector<uint16_t> w =
+            random_bf16_normal(seed, static_cast<int64_t>(rows) * cols, 0.05f);
+        std::vector<uint8_t> p(w.size());
+        std::vector<float> s(static_cast<size_t>(dgpp::fp8_quant::scale_rows(rows)) *
+                             dgpp::fp8_quant::scale_cols(cols));
+        dgpp::fp8_quant::encode_block128(w.data(), cols, rows, cols, p.data(), s.data(), 1);
+        payload = DevBuf(p.size());
+        scales = DevBuf(s.size() * 4);
+        payload.upload(p.data(), p.size());
+        scales.upload(s.data(), s.size() * 4);
+      }
+    };
+    const Matrix gate(501, S, H), up(502, S, H), down(503, H, S);
+    const std::vector<uint16_t> g = random_bf16_normal(504, H, 0.05f);
+    DevBuf dg(g.size() * 2);
+    dg.upload(g.data(), g.size() * 2);
+    for (const int tokens : {1, 3, 8, 13}) {
+      const size_t an = static_cast<size_t>(tokens) * S, on = static_cast<size_t>(tokens) * H;
+      const std::vector<uint16_t> x =
+          random_bf16_normal(505 + tokens, static_cast<int64_t>(on), 1.0f);
+      const std::vector<float> contrib =
+          random_f32_uniform(520 + tokens, static_cast<int64_t>(on) * (K + 1), 0.5f);
+      const std::vector<float> weights =
+          random_f32_uniform(540 + tokens, static_cast<int64_t>(tokens) * K, 0.3f);
+      DevBuf dx(on * 2), dcontrib(contrib.size() * 4), dweights(weights.size() * 4),
+          dpos(static_cast<size_t>(tokens) * 8);
+      dx.upload(x.data(), on * 2);
+      dcontrib.upload(contrib.data(), contrib.size() * 4);
+      dweights.upload(weights.data(), weights.size() * 4);
+      DevBuf dact(an * 2), dsw(static_cast<size_t>(tokens) * 4), dout(on * 2);
+      struct Result {
+        std::vector<uint16_t> act, out;
+        std::vector<float> sw;
+      };
+      const auto run = [&](bool mma, int row0, int count, const int64_t* positions) {
+        const auto tail = mma ? dgpp::qwen_moe_shared_tail_decode_routed_fp8_mma
+                              : dgpp::qwen_moe_shared_tail_decode_routed_fp8;
+        tail(dx.as<uint16_t>() + static_cast<size_t>(row0) * H, static_cast<size_t>(H),
+             gate.payload.as<uint8_t>(), gate.scales.as<float>(), up.payload.as<uint8_t>(),
+             up.scales.as<float>(), down.payload.as<uint8_t>(), down.scales.as<float>(),
+             dg.as<uint16_t>(), dact.as<uint16_t>(), dsw.as<float>(),
+             dcontrib.as<float>() + static_cast<size_t>(row0) * (K + 1) * H,
+             dweights.as<float>() + static_cast<size_t>(row0) * K, K, dout.as<uint16_t>(), count, H,
+             S, st, 7, 7, positions);
+        DGPP_CUDA_OK(cudaStreamSynchronize(st));
+        Result r{std::vector<uint16_t>(static_cast<size_t>(count) * S),
+                 std::vector<uint16_t>(static_cast<size_t>(count) * H),
+                 std::vector<float>(static_cast<size_t>(count))};
+        dact.download(r.act.data(), r.act.size() * 2);
+        dout.download(r.out.data(), r.out.size() * 2);
+        dsw.download(r.sw.data(), r.sw.size() * 4);
+        return r;
+      };
+      const Result gemv = run(false, 0, tokens, nullptr), mma = run(true, 0, tokens, nullptr);
+      require_bf16("mma tail: act", compare_bf16(mma.act, gemv.act, 1), 1e-3, 1e-2);
+      require_rel("mma tail: shared gate",
+                  compare_abs_rel(mma.sw.data(), gemv.sw.data(), tokens, step), step, 0);
+      require_bf16("mma tail: out", compare_bf16(mma.out, gemv.out, 1), 1e-3, 1e-2);
+      for (int row = 0; row < tokens; ++row) {
+        const Result alone = run(true, row, 1, nullptr);
+        require_bitwise("mma tail: a row alone, act", alone.act.data(),
+                        mma.act.data() + static_cast<size_t>(row) * S, S * 2);
+        require_bitwise("mma tail: a row alone, out", alone.out.data(),
+                        mma.out.data() + static_cast<size_t>(row) * H, H * 2);
+        require(alone.sw[0] == mma.sw[static_cast<size_t>(row)],
+                "mma tail: a row alone, shared gate");
+      }
+      std::vector<int64_t> positions(static_cast<size_t>(tokens), 5);
+      positions.back() = -1;
+      dpos.upload(positions.data(), positions.size() * 8);
+      std::vector<uint16_t> want = mma.out;
+      std::fill(want.end() - H, want.end(), uint16_t{0});
+      require(run(true, 0, tokens, dpos.as<int64_t>()).out == want,
+              "mma tail: a padding row must be zeros and move no other");
+    }
+    std::printf("[ OK ] the weights-once shared tail at hidden %d, inter %d: 1, 3, 8 and 13 rows\n",
+                H, S);
   }
 }
 

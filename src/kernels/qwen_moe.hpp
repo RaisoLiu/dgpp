@@ -87,4 +87,17 @@ void qwen_moe_shared_tail_decode_fp8(const uint16_t* x, size_t x_stride, const u
                                      int tokens, int H, int S, cudaStream_t stream,
                                             int rs = 7, int cs = 7);
 
+// The routed tail with the FP8 weights read once per eight rows, on the tensor
+// cores (mma_tile.cuh). The roundings are the tail's above, the FP32 sums of
+// the three projections run in another order, so the two agree to a unit in
+// the last place and not bit for bit. A row's result does not depend on the
+// rows beside it, at any count.
+bool qwen_moe_shared_tail_mma_accepts(int H, int S, int rs, int cs, int top_k);
+void qwen_moe_shared_tail_decode_routed_fp8_mma(
+    const uint16_t* x, size_t x_stride, const uint8_t* gate_p, const float* gate_s,
+    const uint8_t* up_p, const float* up_s, const uint8_t* down_p, const float* down_s,
+    const uint16_t* g, uint16_t* act, float* sw, const float* contrib, const float* weights,
+    int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream, int rs = 7, int cs = 7,
+    const int64_t* positions = nullptr);
+
 }  // namespace dgpp

@@ -11,6 +11,7 @@
 #include "kernels/bf16_gemv.cuh"
 #include "kernels/fp8_gemv.cuh"
 #include "kernels/gemv_common.cuh"
+#include "kernels/mma_tile.cuh"
 #include "kernels/qwen_norm.cuh"
 
 namespace dgpp {
@@ -856,6 +857,207 @@ void act_up_rows(const void* t, int lowrank, int hc, const void* up_w, const flo
   }
 }
 
+// ---- the weights-once forms ---------------------------------------
+// The FP8 down and up projections on the tensor cores (mma_tile.cuh). A site
+// holds two matrices of about 2 MB. The GEMV forms above read them once per
+// four rows and spend an FMA per weight and row, so at eight rows they take
+// 73 us a site where reading the weights takes 19. These read them once per
+// eight rows: 12 us each at any row count up to that.
+
+constexpr int kDownSplits = 16;  // warps a block, each a slice of the columns
+constexpr int kUpTiles = 2;      // eight-column tiles of x a block
+constexpr int kUpHc = 4;         // the hyper-connection branches, one warp each
+
+// t = bf16(Rn . down^T), and the inject gates from one more block. A block
+// owns eight weight rows, warp s the columns [s, s + 1) * W / 16 of them. The
+// slices are summed in order in shared memory. kGroups = W / 1024.
+template <int kGroups>
+__global__ __launch_bounds__(kDownSplits * 32) void gr_down_inject_mma_kernel(
+    const uint16_t* __restrict__ rn, int W, const uint8_t* __restrict__ down_w,
+    const float* __restrict__ down_s, uint16_t* __restrict__ t, int lowrank,
+    const uint16_t* __restrict__ w_inject, float* __restrict__ gates, int hc, float inv_hc,
+    int rows) {
+  dgpp_pdl_preamble();
+  constexpr int kSpan = kGroups * mma_tile::kGroupCols;
+  constexpr int kStride = mma_tile::row_stride(kSpan);
+  extern __shared__ __align__(16) uint8_t smem_down[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int r = lane / 4, q = lane % 4;
+  const int col0 = warp * kSpan;
+  const int n0 = static_cast<int>(blockIdx.x) * mma_tile::kRows;
+  const bool inject = n0 >= lowrank;
+  uint8_t* staged = smem_down + static_cast<size_t>(warp) * mma_tile::kRows * kStride;
+  if (!inject)
+    mma_tile::request_rows(staged, kStride, down_w + static_cast<size_t>(n0) * W + col0,
+                           static_cast<size_t>(W), mma_tile::kRows, kSpan / 16);
+  else  // BF16 rows of twice the bytes, at most four of them
+    mma_tile::request_rows(staged, 2 * kStride, reinterpret_cast<const uint8_t*>(w_inject + col0),
+                           static_cast<size_t>(W) * 2, hc, kSpan / 8);
+  mma_tile::requests_issued();
+  dgpp_pdl_wait();
+
+  const int row0 = static_cast<int>(blockIdx.y) * mma_tile::kRows;
+  const int live = min(rows - row0, mma_tile::kRows);
+  uint4 a[kGroups][2];
+#pragma unroll
+  for (int g = 0; g < kGroups; ++g) {
+    const uint4* p = reinterpret_cast<const uint4*>(rn + static_cast<size_t>(row0 + r) * W + col0 +
+                                                    g * mma_tile::kGroupCols + q * 16);
+    a[g][0] = r < live ? p[0] : mma_tile::zero_unit();
+    a[g][1] = r < live ? p[1] : mma_tile::zero_unit();
+  }
+  mma_tile::requests_landed();
+  __syncwarp();
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  if (!inject) {
+    const float* scale_row = down_s + static_cast<size_t>((n0 + r) >> 7) * ((W + 127) >> 7);
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+      const int col = g * mma_tile::kGroupCols + q * 16;
+      mma_tile::fold_fp8(c, *reinterpret_cast<const uint4*>(staged + r * kStride + col),
+                         scale_row[(col0 + col) >> 7], a[g][0], a[g][1]);
+    }
+  } else {
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+      uint32_t w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+      if (r < hc) {
+        const uint4* p = reinterpret_cast<const uint4*>(staged + r * 2 * kStride +
+                                                        2 * (g * mma_tile::kGroupCols + q * 16));
+        const uint4 lo = p[0], hi = p[1];
+        w[0] = lo.x, w[1] = lo.y, w[2] = lo.z, w[3] = lo.w;
+        w[4] = hi.x, w[5] = hi.y, w[6] = hi.z, w[7] = hi.w;
+      }
+      mma_tile::fold(c, w, a[g][0], a[g][1]);
+    }
+  }
+  float2* slices = reinterpret_cast<float2*>(smem_down + static_cast<size_t>(kDownSplits) *
+                                                             mma_tile::kRows * kStride);
+  slices[threadIdx.x] = make_float2(c[0], c[1]);
+  __syncthreads();
+  if (warp != 0 || r >= live) return;
+  float first = 0.f, second = 0.f;
+#pragma unroll
+  for (int s = 0; s < kDownSplits; ++s) {
+    const float2 v = slices[s * 32 + lane];
+    first += v.x;
+    second += v.y;
+  }
+  if (!inject) {
+    *reinterpret_cast<uint32_t*>(t + static_cast<size_t>(row0 + r) * lowrank + n0 + 2 * q) =
+        mma_tile::pack_bf16(first, second);
+    return;
+  }
+  float* row_gates = gates + static_cast<size_t>(row0 + r) * hc;
+  if (2 * q < hc) row_gates[2 * q] = 2.0f * round_bf16(sigmoid_f(round_bf16(first) * inv_hc));
+  if (2 * q + 1 < hc)
+    row_gates[2 * q + 1] = 2.0f * round_bf16(sigmoid_f(round_bf16(second) * inv_hc));
+}
+
+// x = the mix of Rn's branches by sigmoid(silu(t / hc) . up^T). A tile is
+// eight columns of x: one warp for each branch's rows of `up`, then the first
+// warp finishes the mix (mix_finish_kernel's roundings and order).
+__global__ __launch_bounds__(kUpTiles* kUpHc * 32) void gr_act_up_mix_mma_kernel(
+    const uint16_t* __restrict__ t, int lowrank, float inv_hc, const uint8_t* __restrict__ up_w,
+    const float* __restrict__ up_s, const uint16_t* __restrict__ rn, uint16_t* __restrict__ x,
+    int hidden, int rows) {
+  dgpp_pdl_preamble();
+  extern __shared__ __align__(16) uint8_t smem_up[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int r = lane / 4, q = lane % 4;
+  const int tile = warp / kUpHc, branch = warp % kUpHc;
+  const int j0 = (static_cast<int>(blockIdx.x) * kUpTiles + tile) * mma_tile::kRows;
+  const int stride = mma_tile::row_stride(lowrank), act_stride = mma_tile::act_stride(lowrank);
+  uint16_t* act = reinterpret_cast<uint16_t*>(smem_up);
+  float2* logits =
+      reinterpret_cast<float2*>(act + static_cast<size_t>(mma_tile::kRows) * act_stride);
+  uint8_t* staged = reinterpret_cast<uint8_t*>(logits + kUpTiles * kUpHc * 32) +
+                    static_cast<size_t>(warp) * mma_tile::kRows * stride;
+  const int n0 = branch * hidden + j0;
+  mma_tile::request_rows(staged, stride, up_w + static_cast<size_t>(n0) * lowrank,
+                         static_cast<size_t>(lowrank), mma_tile::kRows, lowrank / 16);
+  mma_tile::requests_issued();
+  dgpp_pdl_wait();
+
+  const int row0 = static_cast<int>(blockIdx.y) * mma_tile::kRows;
+  const int live = min(rows - row0, mma_tile::kRows);
+  uint32_t branches[kUpHc];
+#pragma unroll
+  for (int i = 0; i < kUpHc; ++i)
+    branches[i] = branch == 0 && r < live
+                      ? *reinterpret_cast<const uint32_t*>(
+                            rn + (static_cast<size_t>(row0 + r) * kUpHc + i) * hidden + j0 + 2 * q)
+                      : 0u;
+  const int units = lowrank / 8;
+  for (int i = threadIdx.x; i < mma_tile::kRows * units; i += blockDim.x) {
+    const int row = i / units, u = i - row * units;
+    uint4 v = mma_tile::zero_unit();
+    if (row < live) {
+      v = *reinterpret_cast<const uint4*>(t + static_cast<size_t>(row0 + row) * lowrank + u * 8);
+      const auto silu = [&](uint32_t pair) {
+        const float2 s = mma_tile::unpack_bf16(pair);
+        const float first = s.x * inv_hc, second = s.y * inv_hc;
+        return mma_tile::pack_bf16(first * sigmoid_f(first), second * sigmoid_f(second));
+      };
+      v = make_uint4(silu(v.x), silu(v.y), silu(v.z), silu(v.w));
+    }
+    *reinterpret_cast<uint4*>(act + row * act_stride + u * 8) = v;
+  }
+  mma_tile::requests_landed();
+  __syncthreads();
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  const float* scale_row = up_s + static_cast<size_t>((n0 + r) >> 7) * ((lowrank + 127) >> 7);
+  for (int g = 0; g < lowrank / mma_tile::kGroupCols; ++g) {
+    const int col = g * mma_tile::kGroupCols + q * 16;
+    const uint4* a = reinterpret_cast<const uint4*>(act + r * act_stride + col);
+    mma_tile::fold_fp8(c, *reinterpret_cast<const uint4*>(staged + r * stride + col),
+                       scale_row[col >> 7], a[0], a[1]);
+  }
+  logits[threadIdx.x] = make_float2(c[0], c[1]);
+  __syncthreads();
+  if (branch != 0 || r >= live) return;
+  float first = 0.f, second = 0.f;
+#pragma unroll
+  for (int i = 0; i < kUpHc; ++i) {
+    const float2 logit = logits[threadIdx.x + i * 32], v = mma_tile::unpack_bf16(branches[i]);
+    first += round_bf16(round_bf16(sigmoid_f(round_bf16(logit.x))) * v.x);
+    second += round_bf16(round_bf16(sigmoid_f(round_bf16(logit.y))) * v.y);
+  }
+  *reinterpret_cast<uint32_t*>(x + static_cast<size_t>(row0 + r) * hidden + j0 + 2 * q) =
+      mma_tile::pack_bf16(first * inv_hc, second * inv_hc);
+}
+
+constexpr size_t down_mma_smem(int groups) {
+  return static_cast<size_t>(kDownSplits) *
+         (mma_tile::kRows * mma_tile::row_stride(groups * mma_tile::kGroupCols) +
+          32 * sizeof(float2));
+}
+constexpr size_t up_mma_smem(int lowrank) {
+  return static_cast<size_t>(mma_tile::kRows) * mma_tile::act_stride(lowrank) * 2 +
+         static_cast<size_t>(kUpTiles * kUpHc) *
+             (mma_tile::kRows * mma_tile::row_stride(lowrank) + 32 * sizeof(float2));
+}
+
+template <int kGroups>
+void launch_down_inject_mma(const uint16_t* rn, int W, const uint8_t* down_w, const float* down_s,
+                            uint16_t* t, int lowrank, const uint16_t* w_inject, float* gates,
+                            int hc, int rows, cudaStream_t stream) {
+  constexpr size_t smem = down_mma_smem(kGroups);
+  static_assert(smem <= mma_tile::kMaxBlockSmem);
+  static const bool opted = [] {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(gr_down_inject_mma_kernel<kGroups>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      static_cast<int>(smem)));
+    return true;
+  }();
+  (void)opted;
+  const dim3 grid(lowrank / mma_tile::kRows + (w_inject ? 1 : 0),
+                  (rows + mma_tile::kRows - 1) / mma_tile::kRows);
+  gr_down_inject_mma_kernel<kGroups><<<grid, kDownSplits * 32, smem, stream>>>(
+      rn, W, down_w, down_s, t, lowrank, w_inject, gates, hc, 1.0f / static_cast<float>(hc), rows);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 }  // namespace
 
 bool qwen_gr_fused_mix_accepts(int hc, int hidden, int lowrank) {
@@ -1150,6 +1352,53 @@ void qwen_gr_combine_bf16(void* r_state, const void* rn, const void* w_inject,
                           cudaStream_t stream) {
   qwen_gr_combine_dots_bf16(rn, w_inject, gates, rows, hc, hidden, stream);
   qwen_gr_combine_apply_bf16(r_state, gates, y, rows, hc, hidden, stream);
+}
+
+bool qwen_gr_mma_accepts(int hc, int hidden, int lowrank) {
+  const int groups = hc * hidden / 1024;
+  return hc == kUpHc && hidden % 256 == 0 && (groups == 8 || groups == 10) && lowrank > 0 &&
+         lowrank % mma_tile::kGroupCols == 0 && up_mma_smem(lowrank) <= gemv::kMaxSmemBytes;
+}
+void qwen_gr_down_inject_fp8_mma(const void* rn, const uint8_t* down_p, const float* down_s,
+                                 void* t, int lowrank, const void* w_inject, float* gates, int hc,
+                                 int hidden, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!qwen_gr_mma_accepts(hc, hidden, lowrank))
+    throw std::invalid_argument("qwen_gr_down_inject_fp8_mma: shape");
+  if (!rn || !down_p || !down_s || !t || (w_inject && !gates))
+    throw std::invalid_argument("qwen_gr_down_inject_fp8_mma: null pointer");
+  if (!gemv::aligned16(rn) || !gemv::aligned16(down_p) || !gemv::aligned16(w_inject) ||
+      !gemv::aligned16(t))
+    throw std::invalid_argument("qwen_gr_down_inject_fp8_mma: 16-byte aligned operands required");
+  cudaGetLastError();
+  const int W = hc * hidden;
+  const auto launch = [&](auto groups) {
+    launch_down_inject_mma<decltype(groups)::value>(
+        static_cast<const uint16_t*>(rn), W, down_p, down_s, static_cast<uint16_t*>(t), lowrank,
+        static_cast<const uint16_t*>(w_inject), gates, hc, rows, stream);
+  };
+  if (W == 8 * 1024)
+    launch(std::integral_constant<int, 8>{});
+  else
+    launch(std::integral_constant<int, 10>{});
+}
+void qwen_gr_act_up_mix_fp8_mma(const void* t, int lowrank, int hc, const uint8_t* up_p,
+                                const float* up_s, const void* rn, void* x, int hidden, int rows,
+                                cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!qwen_gr_mma_accepts(hc, hidden, lowrank))
+    throw std::invalid_argument("qwen_gr_act_up_mix_fp8_mma: shape");
+  if (!t || !up_p || !up_s || !rn || !x)
+    throw std::invalid_argument("qwen_gr_act_up_mix_fp8_mma: null pointer");
+  if (!gemv::aligned16(t) || !gemv::aligned16(up_p) || !gemv::aligned16(rn) || !gemv::aligned16(x))
+    throw std::invalid_argument("qwen_gr_act_up_mix_fp8_mma: 16-byte aligned operands required");
+  cudaGetLastError();
+  const dim3 grid(hidden / (kUpTiles * mma_tile::kRows),
+                  (rows + mma_tile::kRows - 1) / mma_tile::kRows);
+  gr_act_up_mix_mma_kernel<<<grid, kUpTiles * kUpHc * 32, up_mma_smem(lowrank), stream>>>(
+      static_cast<const uint16_t*>(t), lowrank, 1.0f / static_cast<float>(hc), up_p, up_s,
+      static_cast<const uint16_t*>(rn), static_cast<uint16_t*>(x), hidden, rows);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 }  // namespace dgpp

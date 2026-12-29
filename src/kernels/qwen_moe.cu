@@ -9,6 +9,7 @@
 #include "kernels/bf16_gemv.cuh"
 #include "kernels/fp8_gemv.cuh"
 #include "kernels/gemv_common.cuh"
+#include "kernels/mma_tile.cuh"
 
 namespace dgpp {
 namespace {
@@ -316,6 +317,165 @@ void tail_rows(const uint16_t* x, size_t x_stride, const void* gate_w, const flo
   }
 }
 
+// ---- the weights-once tail ----------------------------------------
+// The same two launches on the tensor cores (mma_tile.cuh): the FP8 matrices
+// read once per eight rows. The GEMV form above reads them once per four and
+// spends an FMA per weight and row.
+
+constexpr int kGateUpSplits = 4;  // warps a matrix, each a slice of the columns
+constexpr int kDownMmaWarps = 4;  // warps a block of the down projection
+
+// A block owns eight rows of gate_proj (its first warps) and of up_proj (the
+// others). The column slices are summed in order in shared memory and one
+// warp finishes the swiglu. The last block computes the shared gate.
+// kGroups = H / 256.
+template <int kGroups>
+__global__ __launch_bounds__(2 * kGateUpSplits * 32) void shared_gate_up_mma_kernel(
+    const uint16_t* __restrict__ x, size_t x_stride, const uint8_t* __restrict__ gate_w,
+    const float* __restrict__ gate_s, const uint8_t* __restrict__ up_w,
+    const float* __restrict__ up_s, const uint16_t* __restrict__ g, uint16_t* __restrict__ act,
+    float* __restrict__ sw, int S, int H, int tokens, int rs, int cs) {
+  dgpp_pdl_preamble();
+  constexpr int kSpan = kGroups * mma_tile::kGroupCols;
+  constexpr int kStride = mma_tile::row_stride(kSpan);
+  extern __shared__ __align__(16) uint8_t smem_gate_up[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int r = lane / 4, q = lane % 4;
+  const int row0 = static_cast<int>(blockIdx.y) * mma_tile::kRows;
+  const int live = min(tokens - row0, mma_tile::kRows);
+  const int n0 = static_cast<int>(blockIdx.x) * mma_tile::kRows;
+  if (n0 >= S) {
+    dgpp_pdl_wait();
+    if (warp >= live) return;
+    const float w = shared_gate_warp(x + static_cast<size_t>(row0 + warp) * x_stride, g, H, lane);
+    if (lane == 0) sw[row0 + warp] = w;
+    return;
+  }
+  const bool up = warp >= kGateUpSplits;
+  const int col0 = warp % kGateUpSplits * kSpan;
+  uint8_t* staged = smem_gate_up + static_cast<size_t>(warp) * mma_tile::kRows * kStride;
+  mma_tile::request_rows(staged, kStride, (up ? up_w : gate_w) + static_cast<size_t>(n0) * H + col0,
+                         static_cast<size_t>(H), mma_tile::kRows, kSpan / 16);
+  mma_tile::requests_issued();
+  dgpp_pdl_wait();
+
+  uint4 a[kGroups][2];
+#pragma unroll
+  for (int i = 0; i < kGroups; ++i) {
+    const uint4* p = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row0 + r) * x_stride +
+                                                    col0 + i * mma_tile::kGroupCols + q * 16);
+    a[i][0] = r < live ? p[0] : mma_tile::zero_unit();
+    a[i][1] = r < live ? p[1] : mma_tile::zero_unit();
+  }
+  mma_tile::requests_landed();
+  __syncwarp();
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  const float* scale_row =
+      (up ? up_s : gate_s) + static_cast<size_t>((n0 + r) >> rs) * ((H + (1 << cs) - 1) >> cs);
+#pragma unroll
+  for (int i = 0; i < kGroups; ++i) {
+    const int col = i * mma_tile::kGroupCols + q * 16;
+    mma_tile::fold_fp8(c, *reinterpret_cast<const uint4*>(staged + r * kStride + col),
+                       scale_row[(col0 + col) >> cs], a[i][0], a[i][1]);
+  }
+  float2* slices = reinterpret_cast<float2*>(smem_gate_up + static_cast<size_t>(2 * kGateUpSplits) *
+                                                                mma_tile::kRows * kStride);
+  slices[threadIdx.x] = make_float2(c[0], c[1]);
+  __syncthreads();
+  if (warp != 0 || r >= live) return;
+  float gate[2] = {0.f, 0.f}, value[2] = {0.f, 0.f};
+#pragma unroll
+  for (int s = 0; s < kGateUpSplits; ++s) {
+    const float2 a_gate = slices[s * 32 + lane], a_up = slices[(kGateUpSplits + s) * 32 + lane];
+    gate[0] += a_gate.x;
+    gate[1] += a_gate.y;
+    value[0] += a_up.x;
+    value[1] += a_up.y;
+  }
+  const auto swiglu = [](float gate_dot, float up_dot) {  // the chain's roundings, no clamps
+    const float gv = round_bf16(gate_dot);
+    return round_bf16(gv * (1.0f / (1.0f + expf(-gv)))) * round_bf16(up_dot);
+  };
+  *reinterpret_cast<uint32_t*>(act + static_cast<size_t>(row0 + r) * S + n0 + 2 * q) =
+      mma_tile::pack_bf16(swiglu(gate[0], value[0]), swiglu(gate[1], value[1]));
+}
+
+// out = bf16(sw * (act . down^T) + the routed sum), a warp to eight columns of
+// out. The routed sum is shared_down_accum_round_kernel's, in slot order.
+__global__ __launch_bounds__(kDownMmaWarps * 32) void shared_down_accum_mma_kernel(
+    const uint16_t* __restrict__ act, const uint8_t* __restrict__ down_w,
+    const float* __restrict__ down_s, const float* __restrict__ sw, SharedAcc src,
+    uint16_t* __restrict__ out, int H, int S, int tokens, int rs, int cs) {
+  dgpp_pdl_preamble();
+  extern __shared__ __align__(16) uint8_t smem_down[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int r = lane / 4, q = lane % 4;
+  const int n0 = (static_cast<int>(blockIdx.x) * kDownMmaWarps + warp) * mma_tile::kRows;
+  const int stride = mma_tile::row_stride(S), act_stride = mma_tile::act_stride(S);
+  uint16_t* staged_act = reinterpret_cast<uint16_t*>(smem_down);
+  uint8_t* staged = smem_down + static_cast<size_t>(mma_tile::kRows) * act_stride * 2 +
+                    static_cast<size_t>(warp) * mma_tile::kRows * stride;
+  mma_tile::request_rows(staged, stride, down_w + static_cast<size_t>(n0) * S,
+                         static_cast<size_t>(S), mma_tile::kRows, S / 16);
+  mma_tile::requests_issued();
+  dgpp_pdl_wait();
+
+  const int row0 = static_cast<int>(blockIdx.y) * mma_tile::kRows;
+  const int live = min(tokens - row0, mma_tile::kRows);
+  const int row = row0 + r;
+  const bool open = r < live && (src.positions == nullptr || src.positions[row] >= 0);
+  const float gate = open ? sw[row] : 0.f;
+  float2 slot[kSharedAccMaxK];
+  float weight[kSharedAccMaxK];
+#pragma unroll
+  for (int j = 0; j < kSharedAccMaxK; ++j) {
+    const bool used = open && j < src.top_k;
+    slot[j] =
+        used ? *reinterpret_cast<const float2*>(
+                   src.contrib + (static_cast<size_t>(row) * (src.top_k + 1) + j) * H + n0 + 2 * q)
+             : make_float2(0.f, 0.f);
+    weight[j] = used ? src.weights[static_cast<size_t>(row) * src.top_k + j] : 0.f;
+  }
+  const int units = S / 8;
+  for (int i = threadIdx.x; i < mma_tile::kRows * units; i += blockDim.x) {
+    const int t = i / units, u = i - t * units;
+    *reinterpret_cast<uint4*>(staged_act + t * act_stride + u * 8) =
+        t < live ? *reinterpret_cast<const uint4*>(act + static_cast<size_t>(row0 + t) * S + u * 8)
+                 : mma_tile::zero_unit();
+  }
+  mma_tile::requests_landed();
+  __syncthreads();
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  const float* scale_row =
+      down_s + static_cast<size_t>((n0 + r) >> rs) * ((S + (1 << cs) - 1) >> cs);
+  for (int g = 0; g < S / mma_tile::kGroupCols; ++g) {
+    const int col = g * mma_tile::kGroupCols + q * 16;
+    const uint4* a = reinterpret_cast<const uint4*>(staged_act + r * act_stride + col);
+    mma_tile::fold_fp8(c, *reinterpret_cast<const uint4*>(staged + r * stride + col),
+                       scale_row[col >> cs], a[0], a[1]);
+  }
+  if (r >= live) return;
+  float first = 0.f, second = 0.f;
+#pragma unroll
+  for (int j = 0; j < kSharedAccMaxK; ++j) {
+    if (j >= src.top_k) break;
+    first = __fmaf_rn(weight[j], slot[j].x, first);
+    second = __fmaf_rn(weight[j], slot[j].y, second);
+  }
+  *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(row) * H + n0 + 2 * q) =
+      open ? mma_tile::pack_bf16(__fmaf_rn(gate, c[0], first), __fmaf_rn(gate, c[1], second)) : 0u;
+}
+
+constexpr size_t gate_up_mma_smem(int groups) {
+  return static_cast<size_t>(2 * kGateUpSplits) *
+         (mma_tile::kRows * mma_tile::row_stride(groups * mma_tile::kGroupCols) +
+          32 * sizeof(float2));
+}
+constexpr size_t shared_down_mma_smem(int S) {
+  return static_cast<size_t>(mma_tile::kRows) *
+         (mma_tile::act_stride(S) * 2 + kDownMmaWarps * mma_tile::row_stride(S));
+}
+
 __global__ void shared_gate_kernel(const uint16_t* __restrict__ x,
                                    const uint16_t* __restrict__ g,
                                    float* __restrict__ w, int tokens, int hidden) {
@@ -523,4 +683,55 @@ void qwen_moe_shared_down_decode_routed_fp8(const uint16_t* act, const uint8_t* 
   a.top_k = top_k;
   down_rows<true>(act, down_p, down_s, sw, a, out, tokens, H, S, stream, rs, cs);
 }
+
+bool qwen_moe_shared_tail_mma_accepts(int H, int S, int rs, int cs, int top_k) {
+  return (H == 8 * 256 || H == 10 * 256) && S > 0 && S % mma_tile::kGroupCols == 0 &&
+         shared_down_mma_smem(S) <= gemv::kMaxSmemBytes && rs >= 0 && rs <= 7 && cs >= 4 &&
+         cs <= 7 && top_k > 0 && top_k <= kSharedAccMaxK;
+}
+void qwen_moe_shared_tail_decode_routed_fp8_mma(
+    const uint16_t* x, size_t x_stride, const uint8_t* gate_p, const float* gate_s,
+    const uint8_t* up_p, const float* up_s, const uint8_t* down_p, const float* down_s,
+    const uint16_t* g, uint16_t* act, float* sw, const float* contrib, const float* weights,
+    int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream, int rs, int cs,
+    const int64_t* positions) {
+  if (tokens <= 0) return;
+  if (!qwen_moe_shared_tail_mma_accepts(H, S, rs, cs, top_k))
+    throw std::invalid_argument("qwen_moe_shared_tail_decode_routed_fp8_mma: shape");
+  if (!x || !gate_p || !gate_s || !up_p || !up_s || !down_p || !down_s || !act || !sw || !contrib ||
+      !weights || !out)
+    throw std::invalid_argument("qwen_moe_shared_tail_decode_routed_fp8_mma: null pointer");
+  if (x_stride < static_cast<size_t>(H) || x_stride % 8 != 0 || !gemv::aligned16(x) ||
+      !gemv::aligned16(g) || !gemv::aligned16(gate_p) || !gemv::aligned16(up_p) ||
+      !gemv::aligned16(down_p) || !gemv::aligned16(act) || !gemv::aligned16(contrib) ||
+      !gemv::aligned16(out))
+    throw std::invalid_argument(
+        "qwen_moe_shared_tail_decode_routed_fp8_mma: 16-byte aligned operands required");
+  cudaGetLastError();
+  const unsigned groups = static_cast<unsigned>((tokens + mma_tile::kRows - 1) / mma_tile::kRows);
+  const auto gate_up = [&](auto tag) {
+    constexpr int kGroups = decltype(tag)::value;
+    constexpr size_t smem = gate_up_mma_smem(kGroups);
+    static_assert(smem <= gemv::kMaxSmemBytes);
+    shared_gate_up_mma_kernel<kGroups>
+        <<<dim3(S / mma_tile::kRows + 1, groups), 2 * kGateUpSplits * 32, smem, stream>>>(
+            x, x_stride, gate_p, gate_s, up_p, up_s, g, act, sw, S, H, tokens, rs, cs);
+  };
+  if (H == 8 * 256)
+    gate_up(std::integral_constant<int, 8>{});
+  else
+    gate_up(std::integral_constant<int, 10>{});
+  DGPP_CUDA_OK(cudaGetLastError());
+  SharedAcc a;
+  a.positions = positions;
+  a.contrib = contrib;
+  a.weights = weights;
+  a.top_k = top_k;
+  shared_down_accum_mma_kernel<<<
+      dim3((H + kDownMmaWarps * mma_tile::kRows - 1) / (kDownMmaWarps * mma_tile::kRows), groups),
+      kDownMmaWarps * 32, shared_down_mma_smem(S), stream>>>(act, down_p, down_s, sw, a, out, H, S,
+                                                             tokens, rs, cs);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 }  // namespace dgpp

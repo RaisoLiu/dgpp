@@ -196,6 +196,9 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   // same alone and in a batch; the GEMV chain below dense_gemv_rows + 1 was
   // a different chain.
   gw_.mma_from_rows = 1;
+  // One rank and 2,048 wide: what the tuned decode forms are measured on. The
+  // kernels take 2,560 as well.
+  gw_.tuned_decode = tp_world == 1 && cfg_.hidden_size == 2048;
   has_ple_ = !cfg_.ple_layer_ids.empty();
   if (has_ple_) table_ = loader_.load_ngram_table();
   for (int l = 0; l < cfg_.num_hidden_layers; ++l)
@@ -975,6 +978,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
     moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
+    moe_->set_shared_weights_once(gw_.tuned_decode);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
     moe_->set_preserve_fp8_decode_rows(cfg_.fp8_batch_parity);
   } else {

@@ -62,6 +62,9 @@ class SharedExpertMoeLayer {
   // The shared expert's fp8 projections: the streaming tensor-core GEMM
   // from this row count (scale_gemm.hpp; 0: the GEMV chunks to 128 rows).
   void set_mma_from_rows(int rows) { mma_from_rows_ = rows; }
+  // Those weights read once per eight decode rows in the routed chain's tail
+  // (kernels/qwen_moe.hpp *_mma). DGPP_MOE_SHARED_MMA=off keeps the GEMV tail.
+  void set_shared_weights_once(bool enabled);
   void set_prefill_dense_tile(bool enabled) { prefill_dense_tile_ = enabled; }
   void set_preserve_fp8_decode_rows(bool enabled) { preserve_fp8_decode_rows_ = enabled; }
   SharedExpertMoeLayer(const SharedExpertMoeLayer&) = delete;
@@ -119,6 +122,7 @@ class SharedExpertMoeLayer {
 
   bool prefill_dense_tile_ = false;
   bool preserve_fp8_decode_rows_ = false;
+  bool shared_weights_once_ = false;
   SharedExpertMoeWeights w_;
   MoeConfig cfg_;
   IGemm& gemm_;
