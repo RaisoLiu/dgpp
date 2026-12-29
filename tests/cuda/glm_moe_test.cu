@@ -2042,6 +2042,7 @@ DGPP_TEST(moe_nvfp4_pairs_match_slots) {
   check_four_bit_pairs<8, 4096, 512, 16>();
   check_four_bit_pairs<8, 4096, 1024, 16>();
   check_four_bit_pairs<10, 2560, 640, 16>();
+  check_four_bit_pairs<8, 2048, 512, 16>();
 }
 
 DGPP_TEST(moe_int4_pairs_match_slots) {
