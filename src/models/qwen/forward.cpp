@@ -1366,6 +1366,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         replay = gdn_replay_view(req, gdn_ordinal, batched);
         gdn_replay_rows_used_ = batched ? T / std::max(num_requests, 1) : T;  // the commit copies these rows
       }
+      gdn_->set_prefetcher(run.decode ? &prefetch_ : nullptr);
       if (batched) {
         gdn_->enqueue_rows(x_, gdn_rec(0, gdn_ordinal), static_cast<int64_t>(num_gdn_) * gdn_rec_elems_,
                            gdn_conv(0, gdn_ordinal), static_cast<int64_t>(num_gdn_) * gdn_conv_elems_,
@@ -1461,6 +1462,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         });
         configure_gemm_rows(T, run.decode);
       } else {
+        qsa_->set_prefetcher(run.decode ? &prefetch_ : nullptr);
         qsa_->enqueue(x_, T, qrows, cache, attn_out, stream_);
       }
       ++qsa_ordinal;
@@ -2024,6 +2026,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
     qrows.pos0 = first_pos;
     qrows.spans = d_spans;
     qrows.num_requests = num_requests;
+    qsa_->set_prefetcher(decode_row ? &prefetch_ : nullptr);
     qsa_->enqueue(x_, T, qrows, cache, attn_out, stream_);
   }
   if (decode_row) prefetch_ffn_side(r);

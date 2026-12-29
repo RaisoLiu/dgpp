@@ -32,6 +32,8 @@
 
 namespace dgpp {
 
+class WeightPrefetcher;
+
 // The GEMM interface's workspace, shared by every layer object of a model.
 struct QwenGemmWorkspace {
   IGemm* gemm = nullptr;
@@ -57,7 +59,8 @@ struct QwenGemmWorkspace {
   int gemv_rows = 8;
   int mma_from_rows = 0;
   // The decode forms measured on one rank at 2,048 wide: the residual mixers'
-  // and the shared expert's fp8 weights read once per eight rows.
+  // and the shared expert's fp8 weights read once per eight rows, and a
+  // layer's fp8 output projection fetched while the layer computes.
   bool tuned_decode = false;
   // The checkpoint's activation recipe on prefill rows (engine.prefill_activations
   // = native, 2026-10-15): the model's cell, true while the walk's rows are
@@ -211,6 +214,9 @@ class QwenGdnLayer {
   }
   // The model's per-tensor FP8 projection view for this bind (qwen35 only).
   void set_pt_attn(const QwenPtAttnView& v) { pt_ = v; }
+  // Decode walks: the output projection goes to L2 while the convolution and
+  // the recurrence run (kernels/l2_prefetch.hpp). Null: it does not.
+  void set_prefetcher(WeightPrefetcher* prefetch) { prefetch_ = prefetch; }
   // out[T, H] = GDN(x[T, H]); recurrent_state fp32 [lv, V, K] and
   // conv_state bf16 [C, conv_width - 1] updated in place. Speculative rows
   // (the engine's verify) hand post-row snapshots of both states through
@@ -260,6 +266,7 @@ class QwenGdnLayer {
 
  private:
   void in_projections(const uint16_t* x, int tokens, cudaStream_t stream, bool resume);
+  WeightPrefetcher* prefetch_ = nullptr;
   QwenPtAttnView pt_;  // disabled unless the model binds per-tensor weights
   QwenGdnResident w_;
   QwenGemmWorkspace g_;
@@ -328,6 +335,8 @@ class QwenQsaLayer {
   QwenQsaLayer& operator=(const QwenQsaLayer&) = delete;
   void rebind(const QwenQsaResident& w);
 
+  // Decode walks: the output projection goes to L2 while the attention runs.
+  void set_prefetcher(WeightPrefetcher* prefetch) { prefetch_ = prefetch; }
   // out[T, H] = QSA(x[T, H]) for the rows described: projections, norm +
   // RoPE, the K/V appends, the compressed-key maintenance, the selection
   // and the listed attention per row, the gated output projection.
@@ -352,6 +361,7 @@ class QwenQsaLayer {
                     QwenQsaCache& cache, cudaStream_t stream);
   void attend_rows(int tokens, const QwenQsaRows& rows, QwenQsaCache& cache,
                    int offset, cudaStream_t stream);
+  WeightPrefetcher* prefetch_ = nullptr;
   void project_output(uint16_t* out, int tokens, cudaStream_t stream);
   QwenQsaResident w_;
   QwenGemmWorkspace g_;

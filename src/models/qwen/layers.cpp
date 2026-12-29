@@ -28,6 +28,7 @@
 #include "kernels/fp8_dequant.hpp"
 #include "kernels/fp8_gemm.hpp"
 #include "kernels/fp8_per_tensor.hpp"
+#include "kernels/l2_prefetch.hpp"
 #include "kernels/full_attn.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/fp8w_gemm.hpp"
@@ -227,6 +228,15 @@ void gemm_dense(const QwenGemmWorkspace& g, const uint16_t* act, int64_t act_str
   }
   if (!w) throw std::invalid_argument("qwen dense: null weight");
   gemm_bf16(g, act, act_stride, w, out, out_type, m, n, k, stream);
+}
+
+// A layer's fp8 output projection into L2, beside the launches that follow
+// this point.
+void prefetch_projection(WeightPrefetcher* prefetch, const QwenGemmWorkspace& g, const QuantMatrix& w8,
+                         int n, int k, cudaStream_t stream) {
+  if (!g.tuned_decode || w8.payload == nullptr || prefetch == nullptr || !prefetch->enabled()) return;
+  prefetch->open_window(stream, 0, prefetch->layer_rate());
+  prefetch->add_isolated(w8.payload, static_cast<size_t>(n) * static_cast<size_t>(k));
 }
 
 }  // namespace
@@ -708,6 +718,7 @@ void QwenGdnLayer::enqueue(const uint16_t* x, float* recurrent_state, uint16_t* 
   const int C = static_cast<int>(conv_channels_);
   const int LV = lv_ * v_dim_;
   in_projections(x, tokens, stream, resume);
+  prefetch_projection(prefetch_, g_, w_.out_proj_fp8, H, LV, stream);
   kda_causal_conv_silu_bf16(qkv_, C, w_.conv, conv_state, conv_width_ - 1, qkvc_, tokens, C,
                             conv_width_, stream, conv_snap);
   // Prefill-sized walks take the chunked tensor-core form (kernels/
@@ -754,6 +765,7 @@ void QwenGdnLayer::enqueue_rows(const uint16_t* x, float* rec_states, int64_t re
   const int C = static_cast<int>(conv_channels_);
   const int LV = lv_ * v_dim_;
   in_projections(x, rows, stream, /*resume=*/false);
+  prefetch_projection(prefetch_, g_, w_.out_proj_fp8, H, LV, stream);
   kda_causal_conv_silu_bf16_batched(qkv_, C, w_.conv, conv_states, conv_stride, conv_width_ - 1,
                                     qkvc_, rows, C, conv_width_, requests, stream, conv_snap);
   gdn_recurrent_fwd_batched(qkvc_, a_, lv_, b_, lv_, w_.a_log, w_.dt_bias, rec_states, rec_stride,
@@ -927,6 +939,7 @@ void QwenQsaLayer::enqueue(const uint16_t* x, int tokens, const QwenQsaRows& row
   if (tokens <= 0) return;
   validate_rows(tokens, rows, cache);
   project_rows(x, tokens, rows, cache, stream);
+  prefetch_projection(prefetch_, g_, w_.o_proj_fp8, hidden_, lh_ * dim_, stream);
   attend_rows(tokens, rows, cache, 0, stream);
   project_output(out, tokens, stream);
 }
