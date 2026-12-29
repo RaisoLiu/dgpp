@@ -503,6 +503,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "mtp_schedule_per_request") e.mtp_schedule_per_request = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_best_option") e.mtp_schedule_best_option = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_drawn") e.mtp_schedule_drawn = boolean(x, ek, what);
+        else if (p.key == "mtp_schedule_calibrate")
+          e.mtp_schedule_calibrate = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_sampled_scale") {
           e.mtp_schedule_sampled_scale = number(x, ek, what);
           if (!(e.mtp_schedule_sampled_scale >= 0.0 && e.mtp_schedule_sampled_scale <= 1.0))

@@ -300,6 +300,8 @@ struct ServeGraphEngine {
   virtual void set_sampled_schedule_scale(float scale) = 0;
   // engine.mtp_schedule_drawn: drawn drafts follow the schedule, before the warm capture.
   virtual void set_sampled_schedule_drawn(bool on) = 0;
+  // engine.mtp_schedule_calibrate: the confidence fitted to the measured acceptance.
+  virtual void set_schedule_calibration(bool on) = 0;
   // engine.lookup_draft*: fuse strong prompt-history matches into MTP
   // drafts, before the warm capture.
   virtual void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) = 0;
@@ -329,6 +331,7 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
   void configure_block_rows_budget(int budget) override { eng.configure_block_rows_budget(budget); }
   void set_sampled_schedule_scale(float scale) override { eng.set_sampled_schedule_scale(scale); }
   void set_sampled_schedule_drawn(bool on) override { eng.set_sampled_schedule_drawn(on); }
+  void set_schedule_calibration(bool on) override { eng.set_schedule_calibration(on); }
   void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) override {
     eng.set_lookup_drafts(on, nmin, nstrong, agree);
   }
@@ -2510,6 +2513,8 @@ int main(int argc, char** argv) {
       "        the confidence head's, with argmax drafts (--mtp-draft greedy)]\n"
       "      [--mtp-schedule-drawn: a sampled request with drawn drafts\n"
       "        (--mtp-draft sampled) follows the schedule at that scale]\n"
+      "      [--mtp-schedule-calibrate: fit the confidence to the acceptance\n"
+      "        measured while serving, in place of that scale]\n"
       "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
       "      pick's per-rank candidate width; narrower falls back more]\n"
       "  memory plan: [--memory-headroom-gib X (default 0)]: what the plan check keeps free\n"
@@ -2699,6 +2704,8 @@ int main(int argc, char** argv) {
   bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput (floored at the configured lambda)
   double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
   bool mtp_schedule_drawn = false;  // engine.mtp_schedule_drawn: drawn drafts follow the schedule
+  bool mtp_schedule_calibrate =
+      false;  // engine.mtp_schedule_calibrate: fit the confidence to the measured acceptance
   std::string mtp_draft = "auto";  // engine.mtp_draft: auto | sampled | greedy
   double mtp_draft_temperature = 1.0;  // engine.mtp_draft_temperature: the drawn drafts' temperature / the request's
   std::string mtp_verify = "token";  // engine.mtp_verify: token | block
@@ -2871,6 +2878,7 @@ int main(int argc, char** argv) {
     mtp_schedule_adapt = e.mtp_schedule_adapt;
     mtp_schedule_sampled_scale = e.mtp_schedule_sampled_scale;
     mtp_schedule_drawn = e.mtp_schedule_drawn;
+    mtp_schedule_calibrate = e.mtp_schedule_calibrate;
     mtp_draft = e.mtp_draft;
     mtp_draft_temperature = e.mtp_draft_temperature;
     mtp_verify = e.mtp_verify;
@@ -3072,6 +3080,8 @@ int main(int argc, char** argv) {
     else if (a == "--mtp-schedule-fixed-lambda") mtp_schedule_adapt = false;
     else if (a == "--mtp-schedule-sampled-scale") mtp_schedule_sampled_scale = std::stod(next());
     else if (a == "--mtp-schedule-drawn") mtp_schedule_drawn = true;
+    else if (a == "--mtp-schedule-calibrate")
+      mtp_schedule_calibrate = true;
     else if (a == "--mtp-draft") mtp_draft = next();
     else if (a == "--mtp-draft-temperature") mtp_draft_temperature = std::stod(next());
     else if (a == "--mtp-verify") mtp_verify = next();
@@ -3414,6 +3424,7 @@ int main(int argc, char** argv) {
     ws.mtp_schedule_adapt = mtp_schedule_adapt;
     ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
     ws.mtp_schedule_drawn = mtp_schedule_drawn;
+    ws.mtp_schedule_calibrate = mtp_schedule_calibrate;
     ws.mtp_draft = mtp_draft;
     ws.mtp_draft_temperature = mtp_draft_temperature;
     ws.mtp_verify = mtp_verify;
@@ -3623,6 +3634,7 @@ int main(int argc, char** argv) {
         mtp_schedule_adapt = ws.mtp_schedule_adapt;
         mtp_schedule_sampled_scale = ws.mtp_schedule_sampled_scale;
         mtp_schedule_drawn = ws.mtp_schedule_drawn;
+        mtp_schedule_calibrate = ws.mtp_schedule_calibrate;
         mtp_draft = ws.mtp_draft;
         mtp_draft_temperature = ws.mtp_draft_temperature;
         mtp_verify = ws.mtp_verify;
@@ -5268,6 +5280,7 @@ int main(int argc, char** argv) {
                                                                        static_cast<float>(mtp_schedule_row_ms));
             graph_engine->set_sampled_schedule_scale(static_cast<float>(mtp_schedule_sampled_scale));
             graph_engine->set_sampled_schedule_drawn(mtp_schedule_drawn);
+            graph_engine->set_schedule_calibration(mtp_schedule_calibrate);
             graph_engine->configure_verify_schedule(true, static_cast<float>(mtp_schedule_row_ms), lambda,
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,

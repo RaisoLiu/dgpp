@@ -657,7 +657,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
       DGPP_LOG_INFO(
           "rank {}: scheduled verify depth summary — scalar replays per depth [{}] "
-          "({} steps held at the full block: a fresh or sampled slot{}){}{}",
+          "({} steps held at the full block: a fresh or sampled slot{}){}{}{}",
           rank_, hist, sched_full_forced_,
           sched_narrow_ ? std::format("; {} choices past {} live request(s) took the narrow option", sched_live_forced_,
                                       sched_max_live_)
@@ -665,7 +665,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           bhist,
           sched_adapt_ ? std::format("; lambda ended at {:.4f} tok/ms after {} steps (floor {:.4f})",
                                      lambda_now(), sched_lambda_steps_, sched_lambda_)
-                       : std::string());
+                       : std::string(),
+          sched_calibrate_ ? std::format("; the acceptance logit fitted to {:+.2f} {:+.2f} c for greedy and {:+.2f} "
+                                         "{:+.2f} c for sampled requests",
+                                         calibration_[0].bias, calibration_[0].slope, calibration_[1].bias,
+                                         calibration_[1].slope)
+                           : std::string());
       DGPP_LOG_INFO("rank {}: {} graph variants recorded, {} of them while serving; {} batched replays of one reduced "
                     "depth",
                     rank_, graph_captures_, late_graph_captures_, reduced_batch_replays_);
@@ -1041,6 +1046,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // (verify_schedule.hpp, scheduled_verify_best_option). Throughput only:
   // a slot commits its greedy prefix at any depth.
   void set_schedule_best_option(bool on) { sched_best_option_ = on; }
+  // engine.mtp_schedule_calibrate: fit the confidence to the measured
+  // acceptance while serving (verify_schedule.hpp, VerifyCalibration), greedy
+  // and sampled requests apart. Throughput only, as every depth choice is.
+  void set_schedule_calibration(bool on) {
+    sched_calibrate_ = on;
+    calibration_ = {};
+    calibrated_ = {};
+  }
+  // The fit in force for greedy (false) or sampled (true) requests.
+  const VerifyCalibration& schedule_calibration(bool sampled) const {
+    return calibration_[sampled ? 1 : 0];
+  }
   void set_sampled_schedule_scale(float scale) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
@@ -1266,13 +1283,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           sched_adapt_ ? std::format("; lambda adaptive over base {:.1f} + rows x row ms, floored there",
                                      sched_base_ms_)
                        : std::string(),
-          sampled_slots_scheduled()
+          sampled_slots_scheduled() && sched_calibrate_ ? std::string("greedy and sampled slots")
+          : sampled_slots_scheduled()
               ? std::format("greedy slots, and sampled slots at {:.2f} of {}", sched_sampled_scale_,
                             draft_full_path_ && proposal_drafts_enabled() ? "prior prefix acceptance"
                                                                           : "the head's acceptance")
               : std::string("greedy slots only"),
-          draft_full_path_ ? "the draft head's own probabilities"
-                           : "the model's confidence head");
+          std::string(draft_full_path_ ? "the draft head's own probabilities"
+                                       : "the model's confidence head") +
+              (sched_calibrate_ ? ", fitted to the measured acceptance" : ""));
     }
   }
   // Per option, the batched replays of family `family` at that depth.
@@ -2458,7 +2477,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
       confs.push_back(conf);
       avail.push_back(drafts_available(req));
-      scales.push_back(!whole[i] && sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
+      scales.push_back(whole[i] ? 1.0 : accept_scale(req));
     }
     if (any_whole) ++sched_full_forced_;
     const int n = static_cast<int>(reqs.size());
@@ -3302,6 +3321,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           "graph engine: the replay's confidence did not publish within "
           "the pick timeout");
     const float* conf = h_conf_ + static_cast<size_t>(req) * conf_rows_;
+    if (sched_calibrate_) conf = calibrated_confidence(req, conf);
     // A block that is not finite proposes nothing the target accepts and
     // schedules no row: the draft then costs its time and gives none back,
     // with a correct transcript and no other sign. Say so once.
@@ -3311,6 +3331,34 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                      "fp16 range (the pack's input shifts).",
                      rank_);
     return conf;
+  }
+  // The acceptance of a slot's drafts as a fraction of its confidence. A
+  // measured fit already holds it.
+  double accept_scale(int req) const {
+    return sampled_slot(req) && !sched_calibrate_ ? static_cast<double>(sched_sampled_scale_) : 1.0;
+  }
+  // engine.mtp_schedule_calibrate: the slot's logits through the measured fit
+  // of its kind of request. The raw ones stay by value until the pass's
+  // verdict: the replay's own tail overwrites the pinned mirror.
+  const float* calibrated_confidence(int req, const float* conf) {
+    CalibratedSlot& c = calibrated_[static_cast<size_t>(req)];
+    c.rows = std::min(conf_rows_, static_cast<int>(c.raw.size()));
+    std::copy_n(conf, c.rows, c.raw.begin());
+    const size_t n = static_cast<size_t>(c.rows);
+    calibration_[sampled_slot(req) ? 1 : 0].apply({c.raw.data(), n}, {c.fitted.data(), n});
+    return c.fitted.data();
+  }
+  // `tested` drafts of the slot's pass were verified and `accepted` stood. A
+  // pass that no confidence scheduled (a lookup's block, a fresh slot) has
+  // staged no logits and teaches nothing.
+  void observe_calibration(int req, int tested, int accepted) {
+    if (!sched_calibrate_) return;
+    CalibratedSlot& c = calibrated_[static_cast<size_t>(req)];
+    const int n = std::min(tested, c.rows);
+    c.rows = 0;
+    if (n > 0)
+      calibration_[sampled_slot(req) ? 1 : 0].observe({c.raw.data(), static_cast<size_t>(n)},
+                                                      accepted);
   }
   // The option index a step replays: the policy's lowest option covering k
   // drafts (rounding up), and never an option deeper than the `avail`
@@ -3459,7 +3507,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const float* margins = h_margins_ + static_cast<size_t>(req) * conf_rows_;
       if (margins[0] >= 0.f) return depth_option_for(dspark_greedy_depth(conf, margins, avail), avail);
     }
-    const double scale = sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0;
+    const double scale = accept_scale(req);
     if (sched_best_option_ && !depth_hook_) {
       const int best = scheduled_verify_best_option(&conf, 1, avail, sched_row_ms_, lambda_now(), &scale, depth_options_,
                                                     first_policy_option(), avail);
@@ -3490,7 +3538,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       avail = std::min(avail, drafts_available(req));
       if (conf == nullptr) whole = true;
       confs.push_back(conf);
-      scales.push_back(sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
+      scales.push_back(accept_scale(req));
     }
     if (live_gated()) {
       ++sched_live_forced_;
@@ -4283,6 +4331,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
       }
     }
+    observe_calibration(req, rows - 1, static_cast<int>(decided.size()) - 1);
     pending_[static_cast<size_t>(req)] = next;
     if (!verify_progress_.empty())
       verify_progress_[req].record(static_cast<int>(decided.size()));
@@ -5009,6 +5058,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // the distribution: the accept test is per row.
   float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
   bool sched_best_option_ = false;   // set_schedule_best_option (engine.mtp_schedule_best_option)
+  bool sched_calibrate_ = false;     // set_schedule_calibration (engine.mtp_schedule_calibrate)
+  struct CalibratedSlot {
+    std::array<float, kSpecRows> raw{}, fitted{};
+    int rows = 0;  // logits staged for the pass in flight, 0 for none
+  };
+  std::array<CalibratedSlot, kPickMaxRequests> calibrated_{};
+  std::array<VerifyCalibration, 2> calibration_{};  // greedy requests, sampled requests
   bool sched_sampled_drawn_ = false;  // set_sampled_schedule_drawn
   bool sampled_slots_scheduled() const {
     return sched_sampled_scale_ > 0.f && (sched_sampled_drawn_ || !proposal_drafts_enabled());

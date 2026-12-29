@@ -231,6 +231,41 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
   return k;
 }
 
+// engine.mtp_schedule_calibrate: a drafter without a confidence head reports
+// its own mass on a candidate, which says how sure the draft is and not how
+// often the target agrees. The gap depends on the drafter, the language and
+// the sampling settings, so the engine measures it: a logistic regression of
+// accepted against that logit c,
+//   P(draft accepted | the drafts before it were) = sigmoid(bias + slope * c),
+// takes one gradient step per tested draft. A draft counts when every draft
+// before it stood, and the first rejection ends the pass. The rule chose the
+// tested depth from the same logits the fit conditions on, so drafts left out
+// do not bias it. Verdicts and logits are replicated and the arithmetic is one
+// fixed sequence of doubles, so every rank holds the same fit.
+struct VerifyCalibration {
+  static constexpr double kBiasStep = 0.02, kSlopeStep = 0.004;
+  static constexpr double kMaxLogit = 8.;  // past it the mass is certain and its size is rounding
+  double bias = 0., slope = 1.;
+
+  double logit(float c) const {
+    return bias + slope * std::clamp(static_cast<double>(c), -kMaxLogit, kMaxLogit);
+  }
+  void apply(std::span<const float> raw, std::span<float> out) const {
+    for (size_t i = 0; i < raw.size(); ++i) out[i] = static_cast<float>(logit(raw[i]));
+  }
+  // `raw`: the logits of the drafts the pass tested; `accepted`: how many stood.
+  void observe(std::span<const float> raw, int accepted) {
+    for (int i = 0; i < static_cast<int>(raw.size()) && i <= accepted; ++i) {
+      if (!std::isfinite(raw[i])) return;
+      const double error = (i < accepted ? 1. : 0.) - 1. / (1. + std::exp(-logit(raw[i])));
+      bias = std::clamp(bias + kBiasStep * error, -4., 4.);
+      slope = std::clamp(slope + kSlopeStep * error *
+                                     std::clamp(static_cast<double>(raw[i]), -kMaxLogit, kMaxLogit),
+                         0.05, 2.);
+    }
+  }
+};
+
 // A scalar replay can overwrite the pinned draft buffer before the host
 // gets its verdict. Keep the predictions for that replay by value.
 struct VerifyPrediction {

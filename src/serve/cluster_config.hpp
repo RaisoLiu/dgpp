@@ -393,6 +393,9 @@ struct ClusterConfig {
     // the estimate comes from the request's completed passes. Off, it
     // verifies the available block.
     bool mtp_schedule_drawn = false;
+    // Fit the draft's confidence to the acceptance measured while serving,
+    // greedy and sampled requests apart, in place of the fixed scale above.
+    bool mtp_schedule_calibrate = false;
     // A sampled request's drafts: "sampled" (draws from the draft's own
     // distribution, the ratio verify), "greedy" (the draft's argmax, accepted
     // with probability P(draft)) or "auto" (the family's measured better

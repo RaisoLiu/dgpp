@@ -694,6 +694,62 @@ DGPP_TEST(verify_schedule_best_option_weighs_the_two_recorded_depths_around_the_
           "and does not at 0.6");
 }
 
+DGPP_TEST(verify_schedule_calibration_learns_what_the_confidence_is_worth) {
+  // A draft whose mass overstates its acceptance: the true chance that a draft
+  // stands is sigmoid(-0.5 + 0.6 c) for a reported logit c.
+  dgpp::VerifyCalibration fit;
+  require(fit.logit(1.5f) == 1.5 && fit.logit(-20.f) == -8.,
+          "a fresh fit passes the confidence through, bounded");
+  uint32_t state = 12345;
+  const auto uniform = [&] {  // xorshift32
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<double>(state) / 4294967296.0;
+  };
+  double raw_gap = 0., gap = 0.;
+  int measured = 0;
+  for (int pass = 0; pass < 40000; ++pass) {
+    std::array<float, 4> c;
+    std::array<double, 4> p;
+    int accepted = 0;
+    bool stands = true;
+    for (size_t i = 0; i < c.size(); ++i) {
+      c[i] = static_cast<float>(6. * uniform() - 1.5);
+      p[i] = 1. / (1. + std::exp(0.5 - 0.6 * c[i]));
+      stands = stands && uniform() < p[i];
+      accepted += stands ? 1 : 0;
+    }
+    if (pass >= 20000) {
+      raw_gap += std::abs(1. / (1. + std::exp(-c[0])) - p[0]);
+      gap += std::abs(1. / (1. + std::exp(-fit.logit(c[0]))) - p[0]);
+      ++measured;
+    }
+    fit.observe(c, accepted);
+  }
+  require(raw_gap / measured > 0.10, "the reported confidence is off by more than a tenth");
+  require(gap / measured < 0.03, "the fitted one follows the acceptance");
+}
+
+DGPP_TEST(verify_schedule_calibration_reads_only_tested_drafts) {
+  const std::array<float, 3> c{1.f, 2.f, 3.f};
+  dgpp::VerifyCalibration one, all;
+  one.observe({c.data(), 1}, 0);
+  all.observe(c, 0);  // the first rejection ends the pass
+  require(one.bias == all.bias && one.slope == all.slope && one.bias < 0.,
+          "drafts past a rejection say nothing");
+  dgpp::VerifyCalibration none;
+  none.observe({}, 0);
+  const std::array<float, 2> bad{NAN, 1.f};
+  none.observe(bad, 2);
+  require(none.bias == 0. && none.slope == 1., "no draft and no finite confidence change nothing");
+  std::array<float, 2> out{};
+  one.apply({c.data(), 2}, out);
+  require(out[0] == static_cast<float>(one.logit(c[0])) &&
+              out[1] == static_cast<float>(one.logit(c[1])),
+          "apply is the fit");
+}
+
 DGPP_TEST(verify_schedule_degenerate_block) {
   const float lam = dgpp::verify_reservation_lambda(20.0f, 9.0f);
   require(dgpp::scheduled_verify_depth(nullptr, 0, 9.0f, lam) == 0,

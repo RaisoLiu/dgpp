@@ -220,6 +220,8 @@ struct WorldSettings {
   bool mtp_schedule_best_option = false;  // engine.mtp_schedule_best_option
   double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
   bool mtp_schedule_drawn = false;  // engine.mtp_schedule_drawn
+  bool mtp_schedule_calibrate =
+      false;                       // engine.mtp_schedule_calibrate: every rank keeps the same fit
   std::string mtp_draft = "auto";  // engine.mtp_draft: every rank resolves the same rule
   double mtp_draft_temperature = 1.0;  // engine.mtp_draft_temperature: every rank draws the same chain
   // engine.lookup_draft*: every rank fuses the same drafts (deterministic
