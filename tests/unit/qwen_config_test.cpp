@@ -531,6 +531,26 @@ DGPP_TEST(qwen4_moe_architecture_detection) {
           "the family name");
 }
 
+// RadixArk/Qwen4-35B-A3B-NVFP4 stores the e4m3 n-gram table's scale as F32,
+// Qwen3.8-Flash-Next's NVFP4 release and both FP8 releases as BF16.
+DGPP_TEST(qwen4_moe_nvfp4_release_has_an_f32_ngram_scale) {
+  const std::string nvfp4 = R"({"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+    "config_groups": {"group_0": {
+      "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+      "targets": ["model.language_model.layers.0.mlp.experts"]}}})";
+  const auto scale = [](const dgpp::QwenTextConfig& c) {
+    for (const auto& e : dgpp::qwen_expected_text_tensors(c))
+      if (e.role == dgpp::QwenTensorRole::NgramScale) return e.dtype;
+    throw std::runtime_error("no n-gram scale in the declared table");
+  };
+  const dgpp::QwenTextConfig c = parse(qwen4_moe_fixture::text_json(), nvfp4);
+  require(c.experts_nvfp4 && !c.experts_fp8, "NVFP4 routed experts");
+  require(scale(c) == dgpp::DType::F32, "the NVFP4 release's scale is F32");
+  require(scale(parse(qwen4_moe_fixture::text_json(), qwen4_moe_fixture::quant_json())) == dgpp::DType::BF16,
+          "the FP8 release's is BF16");
+  require(scale(parse(text_json(), nvfp4)) == dgpp::DType::BF16, "Flash-Next's NVFP4 release keeps BF16");
+}
+
 DGPP_TEST(qwen4_moe_binding_accepts_either_block_scale_dtype) {
   const dgpp::QwenTextConfig c = parse(qwen4_moe_fixture::text_json(), qwen4_moe_fixture::quant_json());
   require(c.experts_fp8_f32_scales, "the release's scales are F32");

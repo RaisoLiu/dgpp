@@ -364,6 +364,7 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
       c.experts_fp8 = false;
       c.experts_nvfp4 = true;
       c.ngram_table_fp8 = false;
+      c.ngram_scale_f32 = (model_type == "qwen4_moe_text");
       return c;
     }
     // The QAD export (local-inference-lab/Qwen3.8-Flash-Next-NVFP4, issue

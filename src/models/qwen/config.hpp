@@ -123,6 +123,9 @@ struct QwenTextConfig {
   // layer's experts stay FP8 block-128, the n-gram table FP8 as before.
   bool experts_nvfp4 = false;
   bool ngram_table_fp8 = true;
+  // The e4m3 table's per-tensor `weight_scale`: BF16 in the FP8 releases and
+  // in Qwen3.8-Flash-Next's NVFP4 one, F32 in Qwen4-35B-A3B's NVFP4 one.
+  bool ngram_scale_f32 = false;
   // The RadixArk release stores the MTP draft layer's 512 experts as a
   // single fused BF16 tensor pair (gate_up_proj [E, 2*I, H] and
   // down_proj [E, H, I]) instead of per-expert FP8 matrices. When true,

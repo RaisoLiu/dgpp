@@ -110,14 +110,14 @@ bool is_replicated(const QwenExpectedTensor& e) {
 
 int gcd_int(int a, int b) { return std::gcd(a, b); }
 
-// The n-gram table's per-tensor scale: BF16 `weight_scale` (the FP8
-// table), or the NVFP4 table's F32 `weight_scale_2` (the e2m1 x e4m3
-// product's global).
+// The n-gram table's per-tensor scale: `weight_scale`, BF16 or F32 by the
+// release (the FP8 table), or the NVFP4 table's F32 `weight_scale_2` (the
+// e2m1 x e4m3 product's global).
 std::string qwen_ngram_table_scale_name(const QwenTextConfig& cfg, const std::string& ple_embedding_prefix) {
   return ple_embedding_prefix + (cfg.ngram_table_nvfp4 ? "ngram_embedding.weight_scale_2" : "ngram_embedding.weight_scale");
 }
 float qwen_ngram_table_scale(const QwenTextConfig& cfg, const TensorInfo& t) {
-  if (cfg.ngram_table_nvfp4) {
+  if (cfg.ngram_table_nvfp4 || cfg.ngram_scale_f32) {
     float v;
     std::memcpy(&v, t.data, 4);
     if (!(v > 0.0f) || !std::isfinite(v))
