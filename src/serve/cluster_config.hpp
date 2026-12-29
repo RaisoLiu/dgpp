@@ -276,6 +276,11 @@ struct ClusterConfig {
     int dory_loops = 0;
     std::string dory_kv_cache = "per_loop";
     std::string prefill_dense = "auto";  // family default | tile | streaming
+    // The decode rows' form of the load-time FP8 dense stack (the Qwen4 family
+    // at one rank): "auto" reads the FP8 matrices; "fp6" adds a 6-bit copy of
+    // the widest ones and of the head (loaders/fp6_quant.hpp), 0.78 of their
+    // bytes a step for 0.78 of their memory more. Prefill keeps the FP8 ones.
+    std::string decode_dense = "auto";
     std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
     std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
     // The fabric's latency-class collective transport for the decode
@@ -329,8 +334,9 @@ struct ClusterConfig {
     // checkpoint's block_size - 1.
     std::string dflash_model = "";
     // The drafter's block matrices as served: "checkpoint" (bf16, packed
-    // lossless 12-bit under bf16_weights bf12) or "fp8" (block-128 E4M3 —
-    // lossy for the proposals only; the target's verify is exact).
+    // lossless 12-bit under bf16_weights bf12), "fp8" (block-128 E4M3 —
+    // lossy for the proposals only; the target's verify is exact) or "fp6"
+    // (the 6-bit form of decode_dense, Qwen4 targets).
     std::string dflash_weights = "checkpoint";
     // Its serving options: the multi-slot verify replayed as a captured
     // graph (the measured best), the redrafts stacked across slots, and a

@@ -25,10 +25,12 @@
 #include "kernels/qsa.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "kernels/qwen_gr.hpp"
+#include "kernels/fp6_gemv.hpp"
 #include "kernels/fp8_dequant.hpp"
 #include "kernels/fp8_gemm.hpp"
 #include "kernels/fp8_per_tensor.hpp"
 #include "kernels/l2_prefetch.hpp"
+#include "loaders/fp6_quant.hpp"
 #include "kernels/full_attn.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/fp8w_gemm.hpp"
@@ -132,6 +134,16 @@ void gemm_dense(const QwenGemmWorkspace& g, const uint16_t* act, int64_t act_str
     const bool channel = !block128 && w8.scale_block_rows == 1;
     if (!block128 && !channel)
       throw std::invalid_argument("qwen dense fp8: unsupported scale grid");
+    // Decode rows read the 6-bit copy where the loader made one.
+    if (w8.fp6 != nullptr && fp6_gemv_accepts(act, static_cast<size_t>(act_stride), m, k)) {
+      if (out_type == GemmOut::F32)
+        launch_fp6_gemv_f32(act, static_cast<size_t>(act_stride), w8.fp6, static_cast<float*>(out),
+                            m, n, k, static_cast<size_t>(n), stream);
+      else
+        launch_fp6_gemv_bf16(act, static_cast<size_t>(act_stride), w8.fp6,
+                             static_cast<uint16_t*>(out), m, n, k, static_cast<size_t>(n), stream);
+      return;
+    }
     // Prefill-shaped (above the scale GEMM's GEMV lowering): through the
     // BF16 interface on the dequantized matrix when the bridge holds it.
     const size_t bf16_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * 2;
@@ -230,13 +242,15 @@ void gemm_dense(const QwenGemmWorkspace& g, const uint16_t* act, int64_t act_str
   gemm_bf16(g, act, act_stride, w, out, out_type, m, n, k, stream);
 }
 
-// A layer's fp8 output projection into L2, beside the launches that follow
-// this point.
+// A layer's output projection into L2, in the bytes its launch at `rows` will
+// read, beside the launches that follow this point.
 void prefetch_projection(WeightPrefetcher* prefetch, const QwenGemmWorkspace& g, const QuantMatrix& w8,
-                         int n, int k, cudaStream_t stream) {
+                         int rows, int n, int k, cudaStream_t stream) {
   if (!g.tuned_decode || w8.payload == nullptr || prefetch == nullptr || !prefetch->enabled()) return;
+  const bool fp6 = w8.fp6 != nullptr && rows <= kFp6GemvMaxRows;
   prefetch->open_window(stream, 0, prefetch->layer_rate());
-  prefetch->add_isolated(w8.payload, static_cast<size_t>(n) * static_cast<size_t>(k));
+  prefetch->add_isolated(fp6 ? w8.fp6 : w8.payload,
+                         fp6 ? fp6_quant::bytes(n, k) : static_cast<size_t>(n) * static_cast<size_t>(k));
 }
 
 }  // namespace
@@ -718,7 +732,7 @@ void QwenGdnLayer::enqueue(const uint16_t* x, float* recurrent_state, uint16_t* 
   const int C = static_cast<int>(conv_channels_);
   const int LV = lv_ * v_dim_;
   in_projections(x, tokens, stream, resume);
-  prefetch_projection(prefetch_, g_, w_.out_proj_fp8, H, LV, stream);
+  prefetch_projection(prefetch_, g_, w_.out_proj_fp8, tokens, H, LV, stream);
   kda_causal_conv_silu_bf16(qkv_, C, w_.conv, conv_state, conv_width_ - 1, qkvc_, tokens, C,
                             conv_width_, stream, conv_snap);
   // Prefill-sized walks take the chunked tensor-core form (kernels/
@@ -765,7 +779,7 @@ void QwenGdnLayer::enqueue_rows(const uint16_t* x, float* rec_states, int64_t re
   const int C = static_cast<int>(conv_channels_);
   const int LV = lv_ * v_dim_;
   in_projections(x, rows, stream, /*resume=*/false);
-  prefetch_projection(prefetch_, g_, w_.out_proj_fp8, H, LV, stream);
+  prefetch_projection(prefetch_, g_, w_.out_proj_fp8, rows, H, LV, stream);
   kda_causal_conv_silu_bf16_batched(qkv_, C, w_.conv, conv_states, conv_stride, conv_width_ - 1,
                                     qkvc_, rows, C, conv_width_, requests, stream, conv_snap);
   gdn_recurrent_fwd_batched(qkvc_, a_, lv_, b_, lv_, w_.a_log, w_.dt_bias, rec_states, rec_stride,
@@ -939,7 +953,7 @@ void QwenQsaLayer::enqueue(const uint16_t* x, int tokens, const QwenQsaRows& row
   if (tokens <= 0) return;
   validate_rows(tokens, rows, cache);
   project_rows(x, tokens, rows, cache, stream);
-  prefetch_projection(prefetch_, g_, w_.o_proj_fp8, hidden_, lh_ * dim_, stream);
+  prefetch_projection(prefetch_, g_, w_.o_proj_fp8, tokens, hidden_, lh_ * dim_, stream);
   attend_rows(tokens, rows, cache, 0, stream);
   project_output(out, tokens, stream);
 }

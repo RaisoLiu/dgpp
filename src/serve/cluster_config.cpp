@@ -336,6 +336,10 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.dory_kv_cache = text(x, ek, what);
           if (e.dory_kv_cache != "per_loop" && e.dory_kv_cache != "last_loop")
             fail(what, "'" + ek + "' must be \"per_loop\" or \"last_loop\"");
+        } else if (p.key == "decode_dense") {
+          e.decode_dense = text(x, ek, what);
+          if (e.decode_dense != "auto" && e.decode_dense != "fp6")
+            fail(what, "'" + ek + "' must be \"auto\" or \"fp6\"");
         } else if (p.key == "prefill_dense") {
           e.prefill_dense = text(x, ek, what);
           if (e.prefill_dense != "auto" && e.prefill_dense != "tile" && e.prefill_dense != "streaming")
@@ -446,8 +450,9 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "dflash_model") e.dflash_model = text(x, ek, what);
         else if (p.key == "dflash_weights") {
           e.dflash_weights = text(x, ek, what);
-          if (e.dflash_weights != "checkpoint" && e.dflash_weights != "fp8")
-            fail(what, "'" + ek + "' must be checkpoint or fp8");
+          if (e.dflash_weights != "checkpoint" && e.dflash_weights != "fp8" &&
+              e.dflash_weights != "fp6")
+            fail(what, "'" + ek + "' must be checkpoint, fp8 or fp6");
         }
         else if (p.key == "dflash_attention_mix") e.dflash_attention_mix = boolean(x, ek, what);
         else if (p.key == "dflash_verify_graph") e.dflash_verify_graph = boolean(x, ek, what);

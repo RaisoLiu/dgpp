@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include "common/cuda_check.hpp"
+#include "loaders/fp6_quant.hpp"
 #include "loaders/fp8_quant.hpp"
 #include "common/dtypes.hpp"
 #include "engine/decode_outputs.hpp"
@@ -275,8 +276,10 @@ DFlash2Weights::~DFlash2Weights() {
 }
 
 // The fp8 region (engine.dflash_weights fp8): per layer the five block
-// matrices' E4M3 payloads and fp32 block-128 scales, 256-byte aligned.
+// matrices' E4M3 payloads and fp32 block-128 scales, 256-byte aligned. Under
+// engine.dflash_weights fp6 their 6-bit codes, which carry their own scales.
 namespace {
+bool g_block_fp6 = false;
 struct Fp8Off {
   size_t qkv_p, qkv_s, o_p, o_s, gate_p, gate_s, up_p, up_s, down_p, down_s;
 };
@@ -290,8 +293,11 @@ size_t fp8_layout(const DFlash2Config& cfg, int world, std::vector<Fp8Off>* offs
     return o;
   };
   const auto mat = [&](size_t rows, size_t cols, size_t* p, size_t* s) {
-    *p = bump(rows * cols);
-    *s = bump(static_cast<size_t>(fp8_quant::scale_rows(rows)) * fp8_quant::scale_cols(cols) * 4);
+    *p = bump(g_block_fp6 ? fp6_quant::bytes(static_cast<int64_t>(rows), static_cast<int64_t>(cols))
+                          : rows * cols);
+    *s = g_block_fp6 ? *p
+                     : bump(static_cast<size_t>(fp8_quant::scale_rows(rows)) *
+                            fp8_quant::scale_cols(cols) * 4);
   };
   if (offs) offs->resize(cfg.num_hidden_layers);
   for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -306,6 +312,10 @@ size_t fp8_layout(const DFlash2Config& cfg, int world, std::vector<Fp8Off>* offs
   return total;
 }
 }  // namespace
+
+void dflash2_set_block_fp6(bool on) {
+  g_block_fp6 = on;
+}
 
 size_t dflash2_weights_bytes(const DFlash2Config& cfg, int world, bool fp8) {
   // fp8: the five block matrices live in the fp8 arena only (no bf16 copy).
@@ -462,8 +472,20 @@ DFlash2Weights load_dflash2_weights(const DFlash2Config& cfg, const std::string&
   // at `stride`), uploaded to the fp8 arena at the matrix's offsets.
   std::vector<uint8_t> pay;
   std::vector<float> scl;
-  const auto encode_to = [&](const uint16_t* src, size_t stride, int64_t rows, int64_t cols, size_t p_off,
-                             size_t s_off) {
+  const bool fp6 = fp8 && g_block_fp6;
+  const auto encode_to = [&](const uint16_t* src, size_t stride, int64_t rows, int64_t cols,
+                             size_t p_off, size_t s_off) {
+    if (fp6) {
+      if (!fp6_quant::shape_ok(rows, cols))
+        throw std::runtime_error("DFlash2 dflash_weights fp6: a block matrix of " +
+                                 std::to_string(rows) + " x " + std::to_string(cols) +
+                                 " has no 6-bit form");
+      pay.resize(fp6_quant::bytes(rows, cols));
+      fp6_quant::encode(src, stride, rows, cols, pay.data());
+      DGPP_CUDA_OK(cudaMemcpy(static_cast<uint8_t*>(w.fp8_arena) + p_off, pay.data(), pay.size(),
+                              cudaMemcpyHostToDevice));
+      return;
+    }
     pay.resize(static_cast<size_t>(rows) * cols);
     scl.resize(static_cast<size_t>(fp8_quant::scale_rows(rows)) * fp8_quant::scale_cols(cols));
     fp8_quant::encode_block128(src, stride, rows, cols, pay.data(), scl.data());
@@ -593,11 +615,24 @@ DFlash2Weights load_dflash2_weights(const DFlash2Config& cfg, const std::string&
     if (fp8) {
       const Fp8Off& y = f8[static_cast<size_t>(l)];
       const auto* fb = static_cast<const uint8_t*>(w.fp8_arena);
-      lw.qkv_fp8 = fb + y.qkv_p;   lw.qkv_scales = reinterpret_cast<const float*>(fb + y.qkv_s);
-      lw.o_fp8 = fb + y.o_p;       lw.o_scales = reinterpret_cast<const float*>(fb + y.o_s);
-      lw.gate_fp8 = fb + y.gate_p; lw.gate_scales = reinterpret_cast<const float*>(fb + y.gate_s);
-      lw.up_fp8 = fb + y.up_p;     lw.up_scales = reinterpret_cast<const float*>(fb + y.up_s);
-      lw.down_fp8 = fb + y.down_p; lw.down_scales = reinterpret_cast<const float*>(fb + y.down_s);
+      if (fp6) {
+        lw.qkv_fp6 = fb + y.qkv_p;
+        lw.o_fp6 = fb + y.o_p;
+        lw.gate_fp6 = fb + y.gate_p;
+        lw.up_fp6 = fb + y.up_p;
+        lw.down_fp6 = fb + y.down_p;
+      } else {
+        lw.qkv_fp8 = fb + y.qkv_p;
+        lw.qkv_scales = reinterpret_cast<const float*>(fb + y.qkv_s);
+        lw.o_fp8 = fb + y.o_p;
+        lw.o_scales = reinterpret_cast<const float*>(fb + y.o_s);
+        lw.gate_fp8 = fb + y.gate_p;
+        lw.gate_scales = reinterpret_cast<const float*>(fb + y.gate_s);
+        lw.up_fp8 = fb + y.up_p;
+        lw.up_scales = reinterpret_cast<const float*>(fb + y.up_s);
+        lw.down_fp8 = fb + y.down_p;
+        lw.down_scales = reinterpret_cast<const float*>(fb + y.down_s);
+      }
     }
   }
   // fc: the [H, nTaps*H] rows are split into nTaps [H, H] GEMM weights

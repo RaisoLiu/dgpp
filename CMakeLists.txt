@@ -189,6 +189,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/bf16_gemv.cu
   src/kernels/bf12_gemv.cu
   src/kernels/bf12_companions.cpp
+  src/kernels/fp6_gemv.cu
   src/kernels/mma_gemv.cu
   src/kernels/exl3_gemv.cu
   src/kernels/exl3_moe_rows.cu
@@ -3397,6 +3398,12 @@ target_link_libraries(dsv41_dspark_test PRIVATE dgpp_kernels CUDA::cudart)
 dgpp_set_common(dsv41_dspark_test)
 add_test(NAME dsv41_dspark_test COMMAND dsv41_dspark_test)
 set_tests_properties(dsv41_dspark_test PROPERTIES SKIP_RETURN_CODE 2)
+
+add_executable(fp6_gemv_test tests/cuda/fp6_gemv_test.cu)
+target_include_directories(fp6_gemv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(fp6_gemv_test PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(fp6_gemv_test)
+add_test(NAME fp6_gemv_test COMMAND fp6_gemv_test)
 
 add_executable(mma_gemv_test tests/cuda/mma_gemv_test.cu)
 target_include_directories(mma_gemv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

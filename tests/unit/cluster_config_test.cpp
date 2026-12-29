@@ -448,6 +448,17 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
         R"({"model":"m","nodes":["h"],"engine":{"draft_head":")" + mode + R"(","draft_head_blocks":48}})", "t");
     require(dh.engine.draft_head == mode && dh.engine.draft_head_blocks == 48, "draft_head accepts " + mode);
   }
+  // The decode rows' dense form and the block drafter's 6-bit matrices.
+  require(c.engine.decode_dense == "auto", "the 6-bit forms are opt-in");
+  for (const std::string mode : {"auto", "fp6"})
+    require(dgpp::serve::parse_cluster_config(
+                R"({"model":"m","nodes":["h"],"engine":{"decode_dense":")" + mode + R"("}})", "t")
+                    .engine.decode_dense == mode,
+            "decode_dense accepts " + mode);
+  require(dgpp::serve::parse_cluster_config(
+              R"({"model":"m","nodes":["h"],"engine":{"dflash_weights":"fp6"}})", "t")
+                  .engine.dflash_weights == "fp6",
+          "dflash_weights accepts fp6");
   // The KV dtype: named by the config, checked by name.
   const dgpp::serve::ClusterConfig fp8 = dgpp::serve::parse_cluster_config(
       R"({"model":"m","nodes":["h"],"engine":{"kv_dtype":"fp8"}})", "t");
@@ -664,7 +675,7 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
       {R"({"model":"m","nodes":["h"],"engine":{"mtp_verify":"tree"}})",
        "'engine.mtp_verify' must be token or block"},
       {R"({"model":"m","nodes":["h"],"engine":{"dflash_weights":"nvfp4"}})",
-       "'engine.dflash_weights' must be checkpoint or fp8"},
+       "'engine.dflash_weights' must be checkpoint, fp8 or fp6"},
       {R"({"model":"m","nodes":["h"],"engine":{"mtp_expert_format":"int8"}})",
        "'engine.mtp_expert_format' must be \"fp8\", \"bf16_fused\" or \"bf16\""},
       {R"({"model":"m","nodes":["h"],"engine":{"l2_prefetch_layer_rate":"heavy"}})",
@@ -723,6 +734,8 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
        "'engine.qwen4_fp8_batch_parity' must be true or false"},
       {R"({"model":"m","nodes":["h"],"engine":{"draft_head":"auto"}})",
        "'engine.draft_head' must be \"exact\" or \"screen\""},
+      {R"({"model":"m","nodes":["h"],"engine":{"decode_dense":"fp8"}})",
+       "'engine.decode_dense' must be \"auto\" or \"fp6\""},
       {R"({"model":"m","nodes":["h"],"engine":{"draft_head_blocks":0}})",
        "'engine.draft_head_blocks' must be in [1, 64]"},
       {R"({"model":"m","nodes":["h"],"engine":{"index_topk":4096}})",

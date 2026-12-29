@@ -2,6 +2,7 @@
 #include "models/qwen/expert_reader.hpp"
 #include "kernels/packq_head.hpp"
 
+#include "loaders/fp6_quant.hpp"
 #include "loaders/fp8_quant.hpp"
 #include "loaders/fp8_ue8m0.hpp"
 #include "kernels/latent_format.hpp"
@@ -156,6 +157,8 @@ std::string& ngram_table_dir_storage() {
 }
 // The dense stack's form (engine.dense_weights = "fp8", 2026-09-10).
 bool g_dense_weights_fp8 = false;
+// Its 6-bit decode copy beside it (engine.decode_dense = "fp6").
+bool g_decode_dense_fp6 = false;
 std::vector<int32_t> g_draft_vocab_ids;
 
 // A one-dimensional int32/int64 .npy (format 1.0 or 2.0, little-endian, C order).
@@ -814,7 +817,8 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
         seg(2 * K + r * lv * dv, lv * dv, 2 * lk * dk);
       }
       note_read(expected(qkv_name), static_cast<size_t>(local_rows) * H * 2);
-      g.in_proj_qkv_fp8 = encode_fp8(merged.data(), static_cast<size_t>(H), local_rows, H);
+      g.in_proj_qkv_fp8 =
+          encode_fp8(merged.data(), static_cast<size_t>(H), local_rows, H, g_decode_dense_fp6);
       if (copy) consumed(source(qkv_name));
     } else {
       uint16_t* qkv = static_cast<uint16_t*>(
@@ -840,7 +844,8 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     else if (cfg.dense_fp8_shipped)
       g.in_proj_z_fp8 = load_quant_rows(p + "in_proj_z.weight", r * lv * dv, lv * dv);
     else if (g_dense_weights_fp8 && !cfg.dense_fp8_shipped)
-      g.in_proj_z_fp8 = load_bf16_rows_fp8(p + "in_proj_z.weight", r * lv * dv, lv * dv);
+      g.in_proj_z_fp8 =
+          load_bf16_rows_fp8(p + "in_proj_z.weight", r * lv * dv, lv * dv, g_decode_dense_fp6);
     else
       g.in_proj_z = load_bf16_rows(p + "in_proj_z.weight", r * lv * dv, lv * dv);
     if (mxfp8_layer()) {
@@ -858,7 +863,8 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     else if (cfg.dense_fp8_shipped)
       g.out_proj_fp8 = load_quant_cols(p + "out_proj.weight", r * lv * dv, lv * dv);
     else if (g_dense_weights_fp8 && !cfg.dense_fp8_shipped)
-      g.out_proj_fp8 = load_bf16_cols_fp8(p + "out_proj.weight", r * lv * dv, lv * dv);
+      g.out_proj_fp8 =
+          load_bf16_cols_fp8(p + "out_proj.weight", r * lv * dv, lv * dv, g_decode_dense_fp6);
     else
       g.out_proj = load_bf16_cols(p + "out_proj.weight", r * lv * dv, lv * dv);
   }
@@ -885,10 +891,10 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       a.v_proj_fp8 = load_quant_rows(p + "v_proj.weight", kv0, kvn);
       a.o_proj_fp8 = load_quant_cols(p + "o_proj.weight", o0, on);
     } else if (g_dense_weights_fp8 && !cfg.dense_fp8_shipped) {
-      a.q_proj_fp8 = load_bf16_rows_fp8(p + "q_proj.weight", q0, qn);
+      a.q_proj_fp8 = load_bf16_rows_fp8(p + "q_proj.weight", q0, qn, g_decode_dense_fp6);
       a.k_proj_fp8 = load_bf16_rows_fp8(p + "k_proj.weight", kv0, kvn);
       a.v_proj_fp8 = load_bf16_rows_fp8(p + "v_proj.weight", kv0, kvn);
-      a.o_proj_fp8 = load_bf16_cols_fp8(p + "o_proj.weight", o0, on);
+      a.o_proj_fp8 = load_bf16_cols_fp8(p + "o_proj.weight", o0, on, g_decode_dense_fp6);
     } else {
       a.q_proj = load_bf16_rows(p + "q_proj.weight", q0, qn);
       a.k_proj = load_bf16_rows(p + "k_proj.weight", kv0, kvn);
@@ -1431,6 +1437,8 @@ size_t QwenLoaderFamily::globals_bytes(const QwenTextConfig& cfg, int rank, int 
     }
   } else {
     b += dense(head_rows, H);
+    if (g_dense_weights_fp8 && g_decode_dense_fp6)
+      b += align_up_256(fp6_quant::bytes(static_cast<int64_t>(head_rows), cfg.hidden_size));
   }
   b += align_up_256(W * (cfg.norms_f32 ? 4 : 2)) + dense(r, W) + dense(W, r);      // mixer (its norm F32 on the QAD export)
   if (cfg.mtp_layer() >= 0) {
@@ -1639,6 +1647,12 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
           }
         }
       }
+      if (g_decode_dense_fp6 && fp6_quant::shape_ok(count, H)) {
+        auto* packed = static_cast<uint8_t*>(bump.alloc(fp6_quant::bytes(count, H)));
+        fp6_quant::encode(static_cast<const uint16_t*>(t.data) + static_cast<size_t>(begin) * H,
+                          static_cast<size_t>(H), count, H, bump.host(packed));
+        q.fp6 = packed;
+      }
       globals_.lm_head_fp8 = q;
     } else {
       uint16_t* dst = static_cast<uint16_t*>(globals_bump_->alloc(static_cast<size_t>(count) * row_bytes));
@@ -1704,6 +1718,9 @@ bool QwenLoaderFamily::admit_extra_tensor(const Config&, const std::string& name
 // ---- the dense stack's form (engine.dense_weights) ------------------------------
 
 void QwenLayerStream::set_dense_weights_fp8(bool on) { g_dense_weights_fp8 = on; }
+void QwenLayerStream::set_decode_dense_fp6(bool on) {
+  g_decode_dense_fp6 = on;
+}
 bool QwenLayerStream::set_draft_vocab(const std::string& npy_path, std::string* err) {
   std::vector<int32_t> ids;
   std::string e;
@@ -1736,13 +1753,15 @@ bool QwenLayerStream::ngram_prestage() { return g_ngram_prestage; }
 // makes the mismatch explicit).
 // Bit 32 (2026-12-09): the compact 128 x 128 grid beside that 32 x 32 one
 // (qwen4 plan 4e) — the image carries the extra cells too.
+// Bit 64: the dense stack's 6-bit decode copies.
 // The QAD export's forms need no bit of their own: the image key already
 // folds config.json and every shard header, which differ for that
 // checkpoint, and the layout of the existing checkpoints' images is
 // unchanged (nothing is recaptured).
 uint64_t QwenLoaderFamily::loader_format() {
   return (g_dense_weights_fp8 ? 2 : 1) | (g_mtp_experts_bf16_fused ? 4 : 0) | 8 |
-         (g_prefill_fp8_experts ? 16 | 32 : 0);
+         (g_prefill_fp8_experts ? 16 | 32 : 0) |
+         (g_dense_weights_fp8 && g_decode_dense_fp6 ? 64 : 0);
 }
 
 void QwenLayerStream::set_prefill_fp8_experts(bool on) { g_prefill_fp8_experts = on; }

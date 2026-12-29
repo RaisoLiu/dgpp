@@ -557,6 +557,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          (s.window_prefix_histories ? std::format(" wph={}", s.window_prefix_histories) : std::string()) +
          (s.windowed_kv ? " windowed_kv=1" : "") + (s.dflash_attention_mix ? " dfmix=1" : "") +
          (s.mtp_schedule_calibrate ? " mscal=1" : "") +
+         (s.decode_dense == "auto" ? "" : " dcdense=" + s.decode_dense) +
          // Prefill rows computed under the checkpoint's activation recipe
          // are not the BF16 chain's rows: the recipe is part of the
          // world's identity (and of what a cache binding names).
@@ -693,6 +694,10 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.dory_kv_cache);
   out += ",\"pfd\":";
   append_json_string(&out, s.prefill_dense);
+  if (s.decode_dense != "auto") {
+    out += ",\"dcd\":";
+    append_json_string(&out, s.decode_dense);
+  }
   out += std::format(",\"pfo\":{}", s.prefill_fold_overlap ? 1 : 0);
   if (s.prefill_replicate_attention) out += ",\"pra\":1";
   if (s.ngram_cache_keep_mib) out += ",\"ngkeep\":" + std::to_string(s.ngram_cache_keep_mib);
@@ -1065,8 +1070,8 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (const dgpp::minijson::Value* dfdp = v.find("dfdp")) s.dflash_depth = static_cast<int>(dfdp->as_int());
     // Records before 2026-10-05 carry no drafter weight format: the checkpoint's.
     if (const dgpp::minijson::Value* dfw = v.find("dfw")) s.dflash_weights = std::string(dfw->as_string());
-    if (s.dflash_weights != "checkpoint" && s.dflash_weights != "fp8")
-      throw std::runtime_error("worker settings: dfw must be checkpoint or fp8");
+    if (s.dflash_weights != "checkpoint" && s.dflash_weights != "fp8" && s.dflash_weights != "fp6")
+      throw std::runtime_error("worker settings: dfw must be checkpoint, fp8 or fp6");
     if (v.find("pfg")) s.prefill_group = flag("pfg");  // records before 2026-10-05: grouped
     // The L2 prefetcher (2026-10-05); records before it carry the defaults.
     if (v.find("l2p")) s.l2_prefetch = flag("l2p");
@@ -1096,6 +1101,11 @@ JournalRecord decode_journal_line(std::string_view line) {
     // Older records carry no dense form: preserve each family's default.
     if (const dgpp::minijson::Value* pfd = v.find("pfd")) s.prefill_dense = std::string(pfd->as_string());
     else s.prefill_dense = "auto";
+    // Absent when auto, like records before the key.
+    if (const dgpp::minijson::Value* dcd = v.find("dcd"))
+      s.decode_dense = std::string(dcd->as_string());
+    else
+      s.decode_dense = "auto";
     // Records before the fold overlap key (2026-10-18) carry none: on.
     s.prefill_fold_overlap = v.find("pfo") ? flag("pfo") : true;
     s.prefill_replicate_attention = v.find("pra") && flag("pra");
@@ -1225,6 +1235,7 @@ JournalRecord decode_journal_line(std::string_view line) {
         !parse_bf16_residency(s.bf16_weights, nullptr) ||
         (s.prefill != "bounded" && s.prefill != "exact") ||
         (s.prefill_dense != "auto" && s.prefill_dense != "tile" && s.prefill_dense != "streaming") ||
+        (s.decode_dense != "auto" && s.decode_dense != "fp6") ||
         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
         (s.decode_window != "flash" && s.decode_window != "scalar") ||
         (!s.ergo_activation_gather && s.exl3_moe.wide_min_rows != Exl3MoePolicy::kDefaultWideMinRows) ||

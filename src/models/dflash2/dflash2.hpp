@@ -217,6 +217,10 @@ struct DFlash2LayerWeights {
   const uint8_t* gate_fp8 = nullptr;  const float* gate_scales = nullptr;
   const uint8_t* up_fp8 = nullptr;    const float* up_scales = nullptr;
   const uint8_t* down_fp8 = nullptr;  const float* down_scales = nullptr;
+  // Under engine.dflash_weights fp6 the same five as 6-bit codes
+  // (loaders/fp6_quant.hpp) in place of the fp8 forms.
+  const uint8_t *qkv_fp6 = nullptr, *o_fp6 = nullptr, *gate_fp6 = nullptr, *up_fp6 = nullptr,
+                *down_fp6 = nullptr;
   // Native MiniMax MXFP8 uses one E8M0 byte per row and 32 columns.
   const uint8_t *qkv_e8m0 = nullptr, *o_e8m0 = nullptr, *gate_e8m0 = nullptr, *up_e8m0 = nullptr,
                 *down_e8m0 = nullptr;
@@ -365,5 +369,9 @@ DFlash2Weights load_dflash2_weights(const DFlash2Config& cfg, const std::string&
                                     cudaStream_t stream, int rank = 0, int world = 1, bool fp8 = false);
 // The arena size load_dflash2_weights allocates (the memory plan's line).
 size_t dflash2_weights_bytes(const DFlash2Config& cfg, int world = 1, bool fp8 = false);
+// engine.dflash_weights fp6: a drafter loaded with fp8 keeps its block matrices
+// as 6-bit codes instead (the DFlash2 backbone's block forward reads them).
+// Process-wide; set before the memory plan and the load.
+void dflash2_set_block_fp6(bool on);
 
 }  // namespace dgpp

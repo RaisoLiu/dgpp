@@ -2447,6 +2447,9 @@ int main(int argc, char** argv) {
       "    itemized when it does not fit\n"
       "  [--fp8-head gemv|mma (default gemv)]: opt in to Qwen FP8 head streaming MMA.\n"
       "  [--[no-]qwen4-fp8-batch-parity]: favor repeatable single-rank Qwen4 FP8 batches (default off).\n"
+      "  [--decode-dense auto|fp6 (default auto)]: the form decode rows read of the\n"
+      "    Qwen4 FP8 dense matrices on one rank. fp6: a 6-bit copy encoded from the\n"
+      "    checkpoint at load, 0.78 of the bytes a step reads and that much more memory\n"
       "  [--bf16-weights checkpoint|bf12|bf12+bf16 (default checkpoint)]: the resident\n"
       "    form of the bf16 weights the decode GEMV reads. bf12: a lossless 12-bit\n"
       "    form ALONE (bitwise the bf16 GEMV, 0.75 of the bytes per step and of the\n"
@@ -2492,6 +2495,7 @@ int main(int argc, char** argv) {
       "      replaces the MTP draft on an MTP template (the draft's own settings go with the switch\n"
       "      unless named; --mtp beside it is a contradiction and refused); past world 1 it runs on\n"
       "      the decode graph\n"
+      "    [--dflash-weights checkpoint|fp8|fp6]  the drafter's block matrices as served (fp6: the Qwen4 family)\n"
       "    [--no-dflash]  run plain from a drafter template on the decode graph (the A/B knob; add --mtp for the MTP world)\n"
       "    [--no-dflash-verify-graph]  the multi-slot verify as an eager batch (engine.dflash_verify_graph)\n"
       "    [--no-prefill-group]  one cold prompt per prefill walk (engine.prefill_group false)\n"
@@ -2584,7 +2588,7 @@ int main(int argc, char** argv) {
               l2_prefetch_layer_rate = "light";
   int l2_prefetch_window_mib = 12, l2_prefetch_boundary_window_mib = 20;
   int dflash_depth = 0;
-  std::string dflash_weights = "checkpoint";  // engine.dflash_weights: checkpoint | fp8
+  std::string dflash_weights = "checkpoint";  // engine.dflash_weights: checkpoint | fp8 | fp6
   uint16_t port = 8080, fabric_port = 29970, journal_port = 29971;
   // A peer's metrics listener (rank_metrics.hpp): 0 = off; the address
   // defaults to this rank's node in the config.
@@ -2629,6 +2633,7 @@ int main(int argc, char** argv) {
   int dory_loops = 0;                   // engine.dory_loops (Dory1.0-4B; 0 = the checkpoint's)
   std::string dory_kv_cache = "per_loop";  // engine.dory_kv_cache: per_loop | last_loop
   std::string prefill_dense = "auto";  // FP8 grid prefill projections: auto | tile | streaming
+  std::string decode_dense = "auto";   // the decode rows' form of the FP8 dense stack: auto | fp6
   bool prefill_fold_overlap = true;    // the DeepSeek-V4.1 prefill's boundary folds under the other row block's compute
   bool prefill_replicate_attention = false;  // Keep all encoder head shards for TP4 prefill
   bool decode_pdl = true;              // the decode graph's kernel edges programmatic (engine/graph_pdl.hpp)
@@ -2821,6 +2826,7 @@ int main(int argc, char** argv) {
     dory_loops = e.dory_loops;
     dory_kv_cache = e.dory_kv_cache;
     prefill_dense = e.prefill_dense;
+    decode_dense = e.decode_dense;
     prefill_fold_overlap = e.prefill_fold_overlap;
     prefill_replicate_attention = e.prefill_replicate_attention;
     decode_pdl = e.decode_pdl;
@@ -2988,6 +2994,8 @@ int main(int argc, char** argv) {
       draft_head = next();
       draft_head_cli = true;
     } else if (a == "--draft-head-blocks") draft_head_blocks = std::stoi(next());
+    else if (a == "--decode-dense")
+      decode_dense = next();
     else if (a == "--mtp-expert-format") mtp_expert_format = next();
     else if (a == "--bf16-weights") bf16_weights = next();
     else if (a == "--draft-vocab") draft_vocab = next();
@@ -3391,6 +3399,7 @@ int main(int argc, char** argv) {
     ws.dory_loops = dory_loops;
     ws.dory_kv_cache = dory_kv_cache;
     ws.prefill_dense = prefill_dense;
+    ws.decode_dense = decode_dense;
     ws.prefill_fold_overlap = prefill_fold_overlap;
     ws.prefill_replicate_attention = prefill_replicate_attention;
     ws.decode_pdl = decode_pdl;
@@ -3598,6 +3607,7 @@ int main(int argc, char** argv) {
         dory_loops = ws.dory_loops;
         dory_kv_cache = ws.dory_kv_cache;
         prefill_dense = ws.prefill_dense;
+        decode_dense = ws.decode_dense;
         prefill_fold_overlap = ws.prefill_fold_overlap;
         prefill_replicate_attention = ws.prefill_replicate_attention;
         decode_pdl = ws.decode_pdl;
@@ -3780,6 +3790,15 @@ int main(int argc, char** argv) {
                    dgpp::kHeadScreenMaxBlocks, draft_head_blocks);
     return 1;
   }
+  if (decode_dense != "auto" && decode_dense != "fp6") {
+    DGPP_LOG_ERROR("engine.decode_dense (--decode-dense) must be auto or fp6, got '{}'",
+                   decode_dense);
+    return 1;
+  }
+  if (decode_dense == "fp6" && (dense_weights != "fp8" || world != 1)) {
+    DGPP_LOG_ERROR("engine.decode_dense fp6 requires engine.dense_weights fp8 and world_size 1");
+    return 1;
+  }
   dgpp::Bf16Residency bf16_mode = dgpp::Bf16Residency::Checkpoint;
   if (!dgpp::parse_bf16_residency(bf16_weights, &bf16_mode)) {
     DGPP_LOG_ERROR("--bf16-weights must be checkpoint, bf12 or bf12+bf16, got '{}'", bf16_weights);
@@ -3827,6 +3846,7 @@ int main(int argc, char** argv) {
   dgpp::Dsv41Model::set_default_prefill_window_flash(prefill_window == "flash");
   dgpp::Dsv41Model::set_default_decode_window_flash(decode_window == "flash");
   dgpp::QwenLayerStream::set_dense_weights_fp8(dense_weights == "fp8");
+  dgpp::QwenLayerStream::set_decode_dense_fp6(decode_dense == "fp6");
   {
     // The L2 weight prefetcher's settings, before any model builds its prefetcher.
     if (l2_prefetch_window_mib < 1 || l2_prefetch_window_mib > 64 || l2_prefetch_boundary_window_mib < 0 ||
@@ -3904,12 +3924,13 @@ int main(int argc, char** argv) {
     DGPP_LOG_ERROR("{}", e.what());
     return 2;
   }
-  if (dflash_weights != "checkpoint" && dflash_weights != "fp8") {
-    DGPP_LOG_ERROR("--dflash-weights must be checkpoint or fp8, got '{}'", dflash_weights);
+  if (dflash_weights != "checkpoint" && dflash_weights != "fp8" && dflash_weights != "fp6") {
+    DGPP_LOG_ERROR("--dflash-weights must be checkpoint, fp8 or fp6, got '{}'", dflash_weights);
     return 2;
   }
   dgpp::Qwen35Model::set_dflash2_weights_fp8(dflash_weights == "fp8");
-  dgpp::QwenModel::set_dflash2_weights_fp8(dflash_weights == "fp8");
+  dgpp::QwenModel::set_dflash2_weights_fp8(dflash_weights != "checkpoint");
+  dgpp::dflash2_set_block_fp6(dflash_weights == "fp6");
   if (dflash_depth < 0 || dflash_depth > 7) {
     DGPP_LOG_ERROR("engine.dflash_depth (--dflash-depth) must be in [0, 7], got {}", dflash_depth);
     return 2;
@@ -4289,7 +4310,7 @@ int main(int argc, char** argv) {
     }
     if (!dflash_dir.empty()) {
       try {
-        family->set_draft_model(dflash_dir, dflash_weights == "fp8");
+        family->set_draft_model(dflash_dir, dflash_weights != "checkpoint");
       } catch (const std::exception& e) {
         DGPP_LOG_ERROR("{}", e.what());
         return 2;
@@ -4304,6 +4325,10 @@ int main(int argc, char** argv) {
     }
     if (fp8_head == "mma" && !qwen4_family(family->name())) {
       DGPP_LOG_ERROR("engine.fp8_head mma requires the Qwen4 family and engine.dense_weights fp8");
+      return 1;
+    }
+    if ((decode_dense != "auto" || dflash_weights == "fp6") && !qwen4_family(family->name())) {
+      DGPP_LOG_ERROR("engine.decode_dense fp6 and engine.dflash_weights fp6 require the Qwen4 family");
       return 1;
     }
     const std::string family_name = std::string(family->name());

@@ -2,6 +2,7 @@
 #include "models/qwen/image_stage_plan.hpp"
 
 #include "kernels/device_copy.hpp"
+#include "kernels/fp6_gemv.hpp"
 #include "kernels/packq_gemm.hpp"
 #include "kernels/packq_gemv.hpp"
 #include "kernels/packq_head.hpp"
@@ -33,6 +34,7 @@
 #include "kernels/qwen_norm.hpp"
 #include "kernels/qwen_ple.hpp"
 #include "kernels/qwen_vision.hpp"
+#include "loaders/fp6_quant.hpp"
 #include "models/qwen/vision.hpp"
 
 namespace dgpp {
@@ -798,6 +800,20 @@ void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t st
     }
     return;
   }
+  if (globals_.lm_head_fp8.fp6 != nullptr) {
+    const bool selected = last_row_only || compact_row >= 0;
+    const int input_row = compact_row >= 0 ? compact_row : rows - 1;
+    const uint16_t* act = selected ? hidden + static_cast<size_t>(input_row) * H : hidden;
+    const int m = selected ? 1 : rows;
+    if (fp6_gemv_accepts(act, static_cast<size_t>(H), m, H)) {
+      launch_fp6_gemv_f32(
+          act, static_cast<size_t>(H), globals_.lm_head_fp8.fp6,
+          logits_ +
+              static_cast<size_t>(output_row + (last_row_only ? input_row : 0)) * lm_vocab_count_,
+          m, lm_vocab_count_, H, static_cast<size_t>(lm_vocab_count_), stream);
+      return;
+    }
+  }
   if (globals_.lm_head_fp8.payload)
     launch_scale_gemm_f32(hidden, static_cast<size_t>(H), globals_.lm_head_fp8.payload,
                           globals_.lm_head_fp8.scales, logits_ + static_cast<size_t>(output_row) * lm_vocab_count_, rows, lm_vocab_count_, H, stream,
@@ -1073,6 +1089,10 @@ void QwenModel::prefetch_bf16(const char* what, const uint16_t* w, size_t bytes)
 // The FP8 form's payload and scale grid (adjacent grants of one image).
 void QwenModel::prefetch_fp8(const char* what, const QuantMatrix& q) {
   if (!q.payload) return;
+  if (q.fp6 != nullptr && walk_rows_ <= kFp6GemvMaxRows) {
+    prefetch_add(what, q.fp6, fp6_quant::bytes(q.rows, q.cols));
+    return;
+  }
   prefetch_add(what, q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   const size_t grid = static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols());
   if (q.scales) prefetch_add(what, q.scales, grid * 4);

@@ -46,6 +46,9 @@ struct QuantMatrix {
   // takes 128 x 128 blocks (rs = cs = 7). It sits after the members a matrix
   // built by position names (payload, scales, the e8m0 grid, rows, cols).
   const float* scales_compact = nullptr;
+  // The same matrix rounded to 6-bit codes (loaders/fp6_quant.hpp), read by
+  // decode launches in place of the payload; null when none was made.
+  const uint8_t* fp6 = nullptr;
   int64_t scale_rows() const { return (rows + scale_block_rows - 1) / scale_block_rows; }
   int64_t scale_cols() const { return (cols + scale_block_cols - 1) / scale_block_cols; }
   size_t scale_bytes() const {
