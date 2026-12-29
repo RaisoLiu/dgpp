@@ -100,11 +100,16 @@ void head_screen_build_packq(const HeadScreen& s, const PackedMatrix& w, uint64_
 // Per-launch scratch for up to `rows` activation rows.
 struct HeadScreenScratch {
   int8_t* xq = nullptr;     // [rows][k] the rotated int8 rows
-  float* xmeta = nullptr;   // [rows][4]: scale, sum of codes, |x|_2, 0
+  float* xmeta = nullptr;   // [rows][4]: scale, sum of codes, |x|_2, the row's window or 0
   float* bmax = nullptr;    // [rows][nb] the blocks' approximate maxima
   int32_t* cand = nullptr;  // [rows][cap] candidate blocks by value, -1 past the last
+  int32_t* skip = nullptr;  // [rows / 32 ceil] launch_head_screen_gate's
   int rows = 0, cap = 0;
 };
+constexpr int kHeadScreenGateRows = 32;
+constexpr int head_screen_gates(int rows) {
+  return (rows + kHeadScreenGateRows - 1) / kHeadScreenGateRows;
+}
 size_t head_screen_scratch_bytes(int rows, int k, int nb, int cap);
 HeadScreenScratch head_screen_scratch_carve(void* storage, int rows, int k, int nb, int cap);
 
@@ -129,6 +134,50 @@ bool head_screen_opt_in_wide();
 void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* act,
                         size_t act_stride, int rows, float delta, cudaStream_t stream,
                         HeadScreenSums sums = HeadScreenSums::Auto);
+
+// Which rows of a head call may take the screen in place of the whole served
+// head, and how far below its best such a row reads the served head's logits:
+// row r's window is window[row_request[r]] (both on the device), 0 for a row
+// that needs every logit exact; `every` for all rows when window is null.
+struct HeadRowWindows {
+  const float* window = nullptr;         // [requests]
+  const int32_t* row_request = nullptr;  // [rows]
+  float every = 0.0f;
+  __host__ __device__ float of(int row) const {
+    return window != nullptr ? window[row_request[row]] : every;
+  }
+};
+// A token this many nats below the best has under 1/2,900 of its probability.
+constexpr float kHeadScreenWindow = 8.0f;
+// The longest top-k a window serves. On 9,187 recorded rows of Qwen4-35B-A3B
+// the drawn distribution moves by 0.007 % (total variation) at top-k 20 and
+// top-p 0.95 and by 0.06 % at top-k 64 alone; the load-time FP8 head moves it
+// by 0.81 % (docs/mtp.md).
+constexpr int kHeadScreenWindowTopK = 64;
+// The most tokens a row reads from the served head, those of the highest
+// screen values. A row unsure of its token has up to the whole vocabulary
+// within the window, and past this many the numbers above no longer change.
+constexpr int kHeadScreenRowTokens = 2048;
+constexpr int kHeadScreenFloorBins = 64;  // the steps of the window that limit is counted in
+// A draft's rows need only good proposals.
+constexpr float kHeadScreenDraftWindow = 6.0f;
+
+// Whole rows through the screen: out [rows][out_stride] (f32) of a row with a
+// window holds the screen's value of every token, and the served head's own
+// logit (the rescore's row chain) of each token whose screen value lies within
+// the window of the row's best, up to the best kHeadScreenRowTokens. A row
+// without a window keeps what out held. A row's values do not depend on the
+// other rows. Kernel nodes only.
+void launch_head_screen_rows_bf16(const HeadScreen& s, const HeadScreenScratch& sc,
+                                  const uint16_t* w, const uint16_t* act, size_t act_stride,
+                                  int rows, const HeadRowWindows& windows, float* out,
+                                  size_t out_stride, cudaStream_t stream,
+                                  HeadScreenSums sums = HeadScreenSums::Auto);
+// sc.skip[c] = 1 when each of the rows [32 c, 32 c + 32) has a window, so a
+// gated launch of the whole head over them (launch_mma_gemv_bf16_f32_gated)
+// has nothing to do. Kernel nodes only.
+void launch_head_screen_gate(const HeadScreenScratch& sc, const HeadRowWindows& windows, int rows,
+                             cudaStream_t stream);
 
 // The candidate blocks' exact logits into out [rows][out_stride] (f32), -inf
 // in every other column below n. One launch; the weight form picks the

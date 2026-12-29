@@ -129,7 +129,8 @@ Native MTP (GLM-5.3-Flash, the full GLM-5.3, GLM-4.7, MiMo, Qwen3.8-Flash-Next,
 the 27B's MTP mode), the 27B's DFlash2 block (its mask rows' head) and
 DeepSeek-V4.1's DSpark block all draft through it; DeepSeek-V4 keeps the
 screened head it already had (an fp8 copy with an exact candidate pass
-around its Markov bias). The verify's head calls never take the screen, so a
+around its Markov bias). The verify's head calls take the screen only under
+`engine.verify_head: "screen"` (below), so by default a
 greedy transcript is the exact head's whatever the screen proposes, and a
 sampled request's output distribution is exact for any proposal set. What can change is
 which token is drafted: on 5,571 real draft inputs (2026-10-13) the screen
@@ -144,6 +145,33 @@ head is screenable (the rescore reads its planes through
 `kernels/packq_planes.cuh`, the bit-plane read of `kernels/packq_head.hpp`
 restricted to the candidate blocks), but its template keeps the exact head
 until a single-Spark leg measures the screen on it.
+
+### The verify head through the screen
+
+The one-Spark Qwen4 templates convert the vocabulary head to FP8 at load to
+halve the bytes a pass reads. That rounding is visible: on 9,187 verify rows
+recorded from Qwen4-35B-A3B it changes the greedy token of 0.91 % of them.
+`engine.verify_head: "screen"` leaves the head in the checkpoint's BF16 and
+reads it through the draft head's 2-bit copy instead: every token's score
+comes from the copy, and each token within 8 of the row's best is scored again
+from its BF16 row, a median of 5 tokens and a mean of 100 of 248,320. A row
+unsure of its token has thousands within 8. It rescores the best 2,048, which
+gives the same numbers as all of them.
+
+| Verify head, against the BF16 head | Bytes a pass | Other greedy token | Sampled distribution moved (total variation) |
+|---|---:|---:|---:|
+| FP8 at load | 0.51 GB | 0.91 % | 0.81 % |
+| 6 bits (`decode_dense: "fp6"`) | 0.40 GB | 0.74 % | 0.74 % |
+| the screen, BF16 within 8 | 0.13 GB and the rescored rows | 0.00 % | 0.007 % |
+
+The sampled column is at temperature 1, top-k 20 and top-p 0.95. At top-k 64
+alone it is 0.06 % against the FP8 head's 0.81 %, and at min-p 0.05 0.001 %
+against 0.83 %. The screen therefore serves greedy requests and requests with
+a top-k up to 64 or a min-p. Above temperature 1 the window widens with the
+temperature. Other requests need every logit and read the whole BF16 head,
+which the recorded pass launches behind a gate: a pass without such a request
+does not read it. A request's logits do not depend on which head the other
+requests of its batch use.
 
 ## The batched draft chain on GLM-5.3-Flash
 

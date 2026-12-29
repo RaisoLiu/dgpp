@@ -138,6 +138,7 @@ struct WorldSettings {
   std::string fp8_head = "gemv";         // Qwen head: gemv | mma (opt-in)
   std::string draft_head = "exact";      // the MTP draft head's read: exact | screen (2026-10-13)
   int draft_head_blocks = 32;            // the screen's candidate cap in 128-row blocks
+  std::string verify_head = "exact";     // the verify's head read: exact | screen
   std::string dense_weights = "checkpoint";  // the Qwen dense stack's form
   std::string mtp_expert_format = "fp8";      // the Qwen MTP draft experts: fp8 | bf16_fused
   std::string bf16_weights = "checkpoint";   // the bf16 decode weights' resident form: checkpoint | bf12 | bf12+bf16

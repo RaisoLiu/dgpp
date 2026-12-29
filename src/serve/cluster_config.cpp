@@ -261,6 +261,11 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "draft_head_blocks") {
           e.draft_head_blocks = static_cast<int>(integer(x, ek, what, 1, 64));
         }
+        else if (p.key == "verify_head") {
+          e.verify_head = text(x, ek, what);
+          if (e.verify_head != "exact" && e.verify_head != "screen")
+            fail(what, "'" + ek + "' must be \"exact\" or \"screen\"");
+        }
         else if (p.key == "mtp_expert_format") {
           e.mtp_expert_format = text(x, ek, what);
           if (e.mtp_expert_format != "fp8" && e.mtp_expert_format != "bf16_fused" &&

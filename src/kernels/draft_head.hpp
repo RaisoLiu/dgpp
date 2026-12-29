@@ -9,7 +9,8 @@
 // blocks' logits exact, -inf elsewhere) or declines so the caller runs its
 // exact head. A family integrates it in three lines: the memory plan item,
 // init() after its head is bound, and `if (draft && draft_head_.logits(...))`
-// at its draft head site. The verify and prefill heads never see it.
+// at its draft head site. The prefill head never sees it; a verify's rows do
+// only under engine.verify_head = "screen" (verify_logits).
 //
 // The setting is process-wide (engine.draft_head / engine.draft_head_blocks
 // through draft_head_configure before any model is built), like the L2
@@ -28,6 +29,9 @@ namespace dgpp {
 
 struct DraftHeadSettings {
   int blocks = 0;  // the candidate cap in 128-row blocks; 0 = every draft reads the exact head
+  // The verify's rows read the screen too, and a draft's logits outside its
+  // candidates are the screen's in place of -inf (engine.verify_head, bf16 heads).
+  bool verify = false;
 };
 void draft_head_configure(const DraftHeadSettings& s);
 const DraftHeadSettings& draft_head_settings();
@@ -70,6 +74,11 @@ class DraftHead {
   bool enabled() const { return blocks_ > 0; }
   int blocks() const { return blocks_; }
   size_t bytes() const { return bytes_; }
+  // The screen's codes, for a prefetch of what the next head call reads first.
+  const uint32_t* codes() const { return screen_.codes; }
+  size_t code_bytes() const {
+    return static_cast<size_t>(screen_.nb) * (screen_.k / 16) * kHeadScreenBlock * 4;
+  }
   // The masked draft logits of `rows` bf16 hidden rows (stride `stride`
   // elements) into out [rows][out_stride] (f32; out_stride 0 = n): true
   // when the screen took the call, false (nothing written) when it is off
@@ -78,6 +87,15 @@ class DraftHead {
   // each call. Kernel nodes only: capture-safe.
   bool logits(const HeadMatrix& head, const uint16_t* hidden, size_t stride, int rows, float* out,
               size_t out_stride, cudaStream_t stream);
+  // The logits of `rows` hidden rows for a verify (bf16 heads): a row with a
+  // window through the screen (launch_head_screen_rows_bf16), a row without
+  // one from the whole served head, which is read only when a call has such a
+  // row. False (nothing launched) when the setting or the screen is off, rows
+  // exceed the ceiling or the head is not bf16: the caller then runs its exact
+  // head. Kernel nodes only: capture-safe.
+  bool verify_logits(const HeadMatrix& head, const uint16_t* hidden, size_t stride, int rows,
+                     const HeadRowWindows& windows, float* out, size_t out_stride,
+                     cudaStream_t stream);
   // Each row's top k_top of those masked logits (descending score, ties to
   // the lower id) into ids [rows][k_top] and scores [rows][k_top], straight
   // from the candidate blocks: what logits() followed by a top-K of its rows

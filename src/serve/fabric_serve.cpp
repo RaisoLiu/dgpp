@@ -557,6 +557,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          (s.window_prefix_histories ? std::format(" wph={}", s.window_prefix_histories) : std::string()) +
          (s.windowed_kv ? " windowed_kv=1" : "") + (s.dflash_attention_mix ? " dfmix=1" : "") +
          (s.mtp_schedule_calibrate ? " mscal=1" : "") +
+         (s.verify_head == "exact" ? "" : " vhead=" + s.verify_head) +
          (s.decode_dense == "auto" ? "" : " dcdense=" + s.decode_dense) +
          // Prefill rows computed under the checkpoint's activation recipe
          // are not the BF16 chain's rows: the recipe is part of the
@@ -640,6 +641,10 @@ std::string encode_journal_settings(const WorldSettings& s) {
   out += ",\"dh\":";
   append_json_string(&out, s.draft_head);
   out += std::format(",\"dhb\":{}", s.draft_head_blocks);
+  if (s.verify_head != "exact") {
+    out += ",\"vh\":";
+    append_json_string(&out, s.verify_head);
+  }
   out += ",\"mtpef\":";
   append_json_string(&out, s.mtp_expert_format);
   out += ",\"bfw\":";
@@ -1032,6 +1037,14 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (const auto* dhb = v.find("dhb")) {
       if (!dhb->is_number()) throw std::runtime_error("journal: engine.draft_head_blocks must be a number");
       s.draft_head_blocks = static_cast<int>(dhb->as_int());
+    }
+    // Absent when exact, like records before the key.
+    if (const auto* vh = v.find("vh")) {
+      if (!vh->is_string() || (vh->as_string() != "exact" && vh->as_string() != "screen"))
+        throw std::runtime_error("journal: engine.verify_head must be exact or screen");
+      s.verify_head = std::string(vh->as_string());
+    } else {
+      s.verify_head = "exact";
     }
     if (const dgpp::minijson::Value* dw = v.find("dw")) s.dense_weights = std::string(dw->as_string());
     if (const dgpp::minijson::Value* mtpef = v.find("mtpef")) s.mtp_expert_format = std::string(mtpef->as_string());

@@ -366,6 +366,9 @@ class QwenLayerStream : public ResidentLayerStream<QwenLoaderFamily> {
   // its place. Prefill keeps the FP8 matrices. Needs dense_weights_fp8. Set
   // before the stream is built; the memory plan and the image key follow it.
   static void set_decode_dense_fp6(bool on);
+  // engine.verify_head = "screen": the vocabulary head keeps the checkpoint's
+  // bf16 rows under dense_weights_fp8.
+  static void set_head_checkpoint(bool on);
   // The opt-in fp8 prefill GEMM (2026-09-30, engine.prefill_fp8_gemm; NOT
   // bitwise): a prefill-shaped dense product under dense_weights = fp8
   // runs on the fp8 tensor cores (kernels/fp8_gemm: per-token 1 x 128

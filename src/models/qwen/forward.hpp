@@ -98,6 +98,10 @@ class QwenModel : public SessionModel<QwenModel> {
     head_greedy_verify_ = verify;
     head_greedy_draft_ = draft;
   }
+  // engine.verify_head = "screen": each slot's head window (device [slots],
+  // kernels/head_screen.hpp HeadRowWindows). Null: every verify reads the
+  // whole head.
+  void set_head_windows(const float* windows) { head_windows_ = windows; }
   struct PrefillCursor : Base::PrefillCursor {
     const std::vector<ImageInput>* images = nullptr;
   };
@@ -419,6 +423,8 @@ class QwenModel : public SessionModel<QwenModel> {
   DraftHead draft_head_;
   HeadMatrix draft_head_matrix() const;
   bool head_screen_site_ = false;
+  bool head_verify_site_ = false;        // a decode walk's own head call
+  const float* head_windows_ = nullptr;  // device: the slots' windows (set_head_windows)
   const uint8_t* head_greedy_verify_ = nullptr;
   const uint8_t* head_greedy_draft_ = nullptr;
   const int32_t* head_row_req_ = nullptr;  // device: the request of each row of the head call (the walk's table)

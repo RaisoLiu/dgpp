@@ -606,6 +606,152 @@ void test_screen_topk() {
               cases, minus_inf_rows, K);
 }
 
+// The lowest screen value that a row reads exactly: its window below the best,
+// or as many steps of the window as hold kHeadScreenRowTokens tokens.
+float row_floor(const std::vector<float>& screen, float best, float window) {
+  const int steps = dgpp::kHeadScreenFloorBins;
+  const float steps_a_nat = static_cast<float>(steps) / window;
+  std::vector<int> bins(static_cast<size_t>(steps));
+  for (const float v : screen)
+    if (v >= best - window)
+      ++bins[static_cast<size_t>(std::min(static_cast<int>((best - v) * steps_a_nat), steps - 1))];
+  int count = bins[0], b = 1;
+  while (b < steps && count + bins[static_cast<size_t>(b)] <= dgpp::kHeadScreenRowTokens)
+    count += bins[static_cast<size_t>(b++)];
+  return b < steps ? best - static_cast<float>(b) / steps_a_nat : best - window;
+}
+
+// Whole rows through the screen (launch_head_screen_rows_bf16): a row with a
+// window holds the rescore's logit of every token whose screen value lies
+// within the window of the row's best, up to the token limit, and the screen's
+// value of the others, a row without one keeps what the output held, a row's
+// values are the same in any batch and in either form of the sums, and the
+// gate is set only where every row of a chunk has a window.
+void test_screen_rows() {
+  const int max_rows = 64, requests = 5;
+  // Request 2 needs the whole distribution; request 4 reads every token exactly.
+  const std::vector<float> windows = {8.f, 3.f, 0.f, 12.f, 1e6f};
+  int cases = 0;
+  long long exact = 0, screened = 0, limited = 0;
+  for (const bool narrow : {false, true}) {
+    const int n = narrow ? 1000 : 4096, k = narrow ? 256 : 2048;  // 1000: a partial last block
+    const Head h = make_head(700 + static_cast<uint64_t>(k), n, k);
+    uint16_t* d_bf16 = upload(h.bf16);
+    void *storage = nullptr, *scratch = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&storage, dgpp::head_screen_bytes(n, k)));
+    const dgpp::HeadScreen s = dgpp::head_screen_carve(storage, n, k);
+    dgpp::head_screen_build_bf16(s, d_bf16, 79, nullptr);
+    // Every block a candidate: the rescore then writes the whole exact row.
+    const int cap = std::min(s.nb, dgpp::kHeadScreenMaxBlocks);
+    require(cap == s.nb, "screen rows: the reference needs every block");
+    DGPP_CUDA_OK(cudaMalloc(&scratch, dgpp::head_screen_scratch_bytes(max_rows, k, s.nb, cap)));
+    const dgpp::HeadScreenScratch sc =
+        dgpp::head_screen_scratch_carve(scratch, max_rows, k, s.nb, cap);
+    float* d_windows = upload(windows);
+    float *d_exact = nullptr, *d_out = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&d_exact, static_cast<size_t>(max_rows) * n * 4));
+    DGPP_CUDA_OK(cudaMalloc(&d_out, static_cast<size_t>(max_rows) * n * 4));
+    for (const int rows : {1, 5, 8, 33, 64}) {
+      uint16_t* d_act = upload(form_rows(h, rows, 1300 + static_cast<uint64_t>(rows)));
+      std::vector<int32_t> request(static_cast<size_t>(rows));
+      // Rows from 32 on belong to requests with a window.
+      for (int r = 0; r < rows; ++r)
+        request[static_cast<size_t>(r)] = r < 32 ? r % requests : (r % 2 ? 0 : 3);
+      int32_t* d_request = upload(request);
+      const dgpp::HeadRowWindows hw{d_windows, d_request};
+      dgpp::launch_head_screen(s, sc, d_act, static_cast<size_t>(k), rows, 1e9f, nullptr);
+      dgpp::launch_head_rescore_bf16(s, sc, d_bf16, d_act, static_cast<size_t>(k), rows, d_exact,
+                                     static_cast<size_t>(n), nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      const std::vector<float> want = download(d_exact, static_cast<size_t>(rows) * n);
+      std::vector<float> first;
+      for (const dgpp::HeadScreenSums sums :
+           {dgpp::HeadScreenSums::Dp4a, dgpp::HeadScreenSums::Mma16, dgpp::HeadScreenSums::Auto}) {
+        DGPP_CUDA_OK(cudaMemset(d_out, 0x5A, static_cast<size_t>(rows) * n * 4));
+        dgpp::launch_head_screen_gate(sc, hw, rows, nullptr);
+        dgpp::launch_head_screen_rows_bf16(s, sc, d_bf16, d_act, static_cast<size_t>(k), rows, hw,
+                                           d_out, static_cast<size_t>(n), nullptr, sums);
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        const std::vector<float> got = download(d_out, static_cast<size_t>(rows) * n);
+        if (first.empty()) first = got;
+        const std::string where = "n " + std::to_string(n) + " rows " + std::to_string(rows);
+        require(same_bits(first, got), "screen rows: the forms of the sums disagree at " + where);
+        const std::vector<int32_t> skip =
+            download(sc.skip, static_cast<size_t>(dgpp::head_screen_gates(rows)));
+        require(skip[0] == (rows > 2 ? 0 : 1), "screen rows: the first chunk's gate at " + where);
+        if (rows > 32)
+          require(skip[1] == 1,
+                  "screen rows: a chunk of windowed rows does not skip the whole head at " + where);
+        ++cases;
+      }
+      float kept;
+      std::memset(&kept, 0x5A, 4);
+      const std::vector<float> bmax = download(sc.bmax, static_cast<size_t>(rows) * s.nb);
+      // The screen's own values: under a window this small only a row's best is read exactly.
+      dgpp::launch_head_screen_rows_bf16(s, sc, d_bf16, d_act, static_cast<size_t>(k), rows,
+                                         dgpp::HeadRowWindows{nullptr, nullptr, 1e-30f}, d_out,
+                                         static_cast<size_t>(n), nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      const std::vector<float> values = download(d_out, static_cast<size_t>(rows) * n);
+      for (int r = 0; r < rows; ++r) {
+        const float window = windows[static_cast<size_t>(request[static_cast<size_t>(r)])];
+        const float* g = first.data() + static_cast<size_t>(r) * n;
+        const float* w = want.data() + static_cast<size_t>(r) * n;
+        if (window == 0.f) {
+          for (int t = 0; t < n; ++t)
+            require(g[t] == kept, "screen rows: a row without a window was written");
+          continue;
+        }
+        if (r % 8 == 7) continue;  // form_rows' NaN row: the reference selects no block for it
+        const float best = *std::max_element(bmax.begin() + static_cast<size_t>(r) * s.nb,
+                                             bmax.begin() + static_cast<size_t>(r + 1) * s.nb);
+        std::vector<float> screen(values.begin() + static_cast<size_t>(r) * n,
+                                  values.begin() + static_cast<size_t>(r + 1) * n);
+        for (int t = 0; t < n; ++t)
+          if (screen[static_cast<size_t>(t)] == w[t] &&
+              bmax[static_cast<size_t>(r) * s.nb + t / dgpp::kHeadScreenBlock] == best)
+            screen[static_cast<size_t>(t)] = best;
+        const float lowest = row_floor(screen, best, window);
+        limited += lowest > best - window ? 1 : 0;
+        int differing = 0;
+        for (int t = 0; t < n; ++t) {
+          const float v = screen[static_cast<size_t>(t)];
+          require(g[t] == (v >= lowest ? w[t] : v),
+                  "screen rows: a token has neither the head's logit nor the screen's value");
+          ++(v >= lowest ? exact : screened);
+          differing += g[t] == w[t] ? 0 : 1;
+        }
+        if (window == 1e6f)
+          require(differing == 0,
+                  "screen rows: a row that reads every token exactly has a screened one");
+      }
+      // Each row alone.
+      for (int r = 0; r < rows; r += 7) {
+        const dgpp::HeadRowWindows one{d_windows, d_request + r};
+        DGPP_CUDA_OK(cudaMemset(d_out, 0x5A, static_cast<size_t>(n) * 4));
+        dgpp::launch_head_screen_rows_bf16(s, sc, d_bf16, d_act + static_cast<size_t>(r) * k,
+                                           static_cast<size_t>(k), 1, one, d_out,
+                                           static_cast<size_t>(n), nullptr);
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        require(same_bits(download(d_out, static_cast<size_t>(n)),
+                          std::vector<float>(first.begin() + static_cast<size_t>(r) * n,
+                                             first.begin() + static_cast<size_t>(r + 1) * n)),
+                "screen rows: a row alone differs from the row in its batch");
+      }
+      DGPP_CUDA_OK(cudaFree(d_act));
+      DGPP_CUDA_OK(cudaFree(d_request));
+    }
+    for (void* p : {storage, scratch, static_cast<void*>(d_windows), static_cast<void*>(d_exact),
+                    static_cast<void*>(d_out), static_cast<void*>(d_bf16)})
+      DGPP_CUDA_OK(cudaFree(p));
+  }
+  require(exact > 0 && screened > 0 && limited > 0, "screen rows: every kind of row must occur");
+  std::printf(
+      "[ OK ] screen rows: exact within each row's window, the screen's values outside (%d cases, "
+      "%lld and %lld tokens, %lld rows at the token limit)\n",
+      cases, exact, screened, limited);
+}
+
 }  // namespace
 
 int main() {
@@ -627,6 +773,7 @@ int main() {
     run_case({259, 384, 9, 2, true}, 10);     // half a CTA in the final rotation, partial last block
     test_screen_sums();
     test_screen_topk();
+    test_screen_rows();
     std::printf("[ OK ] head_screen_test\n");
     return 0;
   } catch (const std::exception& e) {

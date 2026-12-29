@@ -2450,6 +2450,9 @@ int main(int argc, char** argv) {
       "  [--decode-dense auto|fp6 (default auto)]: the form decode rows read of the\n"
       "    Qwen4 FP8 dense matrices on one rank. fp6: a 6-bit copy encoded from the\n"
       "    checkpoint at load, 0.78 of the bytes a step reads and that much more memory\n"
+      "  [--verify-head exact|screen (default exact)]: the Qwen4 verify's head read on one\n"
+      "    rank. screen: score with the 2-bit copy of --draft-head screen, then the tokens\n"
+      "    near the best again from the checkpoint's bf16 rows\n"
       "  [--bf16-weights checkpoint|bf12|bf12+bf16 (default checkpoint)]: the resident\n"
       "    form of the bf16 weights the decode GEMV reads. bf12: a lossless 12-bit\n"
       "    form ALONE (bitwise the bf16 GEMV, 0.75 of the bytes per step and of the\n"
@@ -2607,6 +2610,7 @@ int main(int argc, char** argv) {
   bool qwen4_fp8_batch_parity = false;
   std::string draft_head = "exact";         // the MTP draft head's read: exact | screen (engine.draft_head)
   int draft_head_blocks = 32;               // the screen's candidate cap (engine.draft_head_blocks)
+  std::string verify_head = "exact";  // the verify's head read: exact | screen (engine.verify_head)
   std::string dense_weights = "checkpoint";  // the Qwen dense stack: checkpoint | fp8
   std::string mtp_expert_format = "fp8";    // the Qwen MTP draft experts: fp8 | bf16_fused | bf16 (qwen3_5 MoE)
   std::string bf16_weights = "checkpoint";  // the bf16 decode weights' resident form: checkpoint | bf12 | bf12+bf16
@@ -2799,6 +2803,7 @@ int main(int argc, char** argv) {
     fp8_head = e.fp8_head;
     qwen4_fp8_batch_parity = e.qwen4_fp8_batch_parity;
     draft_head = e.draft_head;
+    verify_head = e.verify_head;
     draft_head_blocks = e.draft_head_blocks;
     mtp_expert_format = e.mtp_expert_format;
     bf16_weights = e.bf16_weights;
@@ -2994,6 +2999,8 @@ int main(int argc, char** argv) {
       draft_head = next();
       draft_head_cli = true;
     } else if (a == "--draft-head-blocks") draft_head_blocks = std::stoi(next());
+    else if (a == "--verify-head")
+      verify_head = next();
     else if (a == "--decode-dense")
       decode_dense = next();
     else if (a == "--mtp-expert-format") mtp_expert_format = next();
@@ -3357,6 +3364,7 @@ int main(int argc, char** argv) {
     ws.fp8_head = fp8_head;
     ws.qwen4_fp8_batch_parity = qwen4_fp8_batch_parity;
     ws.draft_head = draft_head;
+    ws.verify_head = verify_head;
     ws.draft_head_blocks = draft_head_blocks;
     ws.mtp_expert_format = mtp_expert_format;
     ws.bf16_weights = bf16_weights;
@@ -3565,6 +3573,7 @@ int main(int argc, char** argv) {
         fp8_head = ws.fp8_head;
         qwen4_fp8_batch_parity = ws.qwen4_fp8_batch_parity;
         draft_head = ws.draft_head;
+        verify_head = ws.verify_head;
         draft_head_blocks = ws.draft_head_blocks;
         mtp_expert_format = ws.mtp_expert_format;
         bf16_weights = ws.bf16_weights;
@@ -3790,6 +3799,17 @@ int main(int argc, char** argv) {
                    dgpp::kHeadScreenMaxBlocks, draft_head_blocks);
     return 1;
   }
+  if (verify_head != "exact" && verify_head != "screen") {
+    DGPP_LOG_ERROR("engine.verify_head (--verify-head) must be exact or screen, got '{}'",
+                   verify_head);
+    return 1;
+  }
+  if (verify_head == "screen" && (draft_head != "screen" || world != 1 || !decode_graph)) {
+    DGPP_LOG_ERROR(
+        "engine.verify_head screen requires engine.draft_head screen, engine.decode_graph and "
+        "world_size 1");
+    return 1;
+  }
   if (decode_dense != "auto" && decode_dense != "fp6") {
     DGPP_LOG_ERROR("engine.decode_dense (--decode-dense) must be auto or fp6, got '{}'",
                    decode_dense);
@@ -3847,6 +3867,7 @@ int main(int argc, char** argv) {
   dgpp::Dsv41Model::set_default_decode_window_flash(decode_window == "flash");
   dgpp::QwenLayerStream::set_dense_weights_fp8(dense_weights == "fp8");
   dgpp::QwenLayerStream::set_decode_dense_fp6(decode_dense == "fp6");
+  dgpp::QwenLayerStream::set_head_checkpoint(verify_head == "screen");
   {
     // The L2 weight prefetcher's settings, before any model builds its prefetcher.
     if (l2_prefetch_window_mib < 1 || l2_prefetch_window_mib > 64 || l2_prefetch_boundary_window_mib < 0 ||
@@ -3973,7 +3994,8 @@ int main(int argc, char** argv) {
   // The draft head's screen (engine.draft_head; kernels/draft_head.hpp): a
   // process-wide setting every family reads at construction (its memory
   // plan too) — the decode drafts' head reads through the 2-bit copy.
-  dgpp::draft_head_configure(dgpp::DraftHeadSettings{draft_head == "screen" ? draft_head_blocks : 0});
+  dgpp::draft_head_configure(dgpp::DraftHeadSettings{draft_head == "screen" ? draft_head_blocks : 0,
+                                                     verify_head == "screen"});
   if (draft_head == "screen")
     DGPP_LOG_INFO("draft head: screen (2-bit rotated copy, cap {} blocks of 128 rows; kernels/head_screen.hpp)",
                   draft_head_blocks);
@@ -4327,8 +4349,11 @@ int main(int argc, char** argv) {
       DGPP_LOG_ERROR("engine.fp8_head mma requires the Qwen4 family and engine.dense_weights fp8");
       return 1;
     }
-    if ((decode_dense != "auto" || dflash_weights == "fp6") && !qwen4_family(family->name())) {
-      DGPP_LOG_ERROR("engine.decode_dense fp6 and engine.dflash_weights fp6 require the Qwen4 family");
+    if ((verify_head != "exact" || decode_dense != "auto" || dflash_weights == "fp6") &&
+        !qwen4_family(family->name())) {
+      DGPP_LOG_ERROR(
+          "engine.verify_head screen, engine.decode_dense fp6 and engine.dflash_weights fp6 "
+          "require the Qwen4 family");
       return 1;
     }
     const std::string family_name = std::string(family->name());

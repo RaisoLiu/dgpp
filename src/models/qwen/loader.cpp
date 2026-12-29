@@ -159,6 +159,8 @@ std::string& ngram_table_dir_storage() {
 bool g_dense_weights_fp8 = false;
 // Its 6-bit decode copy beside it (engine.decode_dense = "fp6").
 bool g_decode_dense_fp6 = false;
+// The head left as the checkpoint ships it (engine.verify_head = "screen").
+bool g_head_checkpoint = false;
 std::vector<int32_t> g_draft_vocab_ids;
 
 // A one-dimensional int32/int64 .npy (format 1.0 or 2.0, little-endian, C order).
@@ -1436,8 +1438,9 @@ size_t QwenLoaderFamily::globals_bytes(const QwenTextConfig& cfg, int rank, int 
       b += align_up_256(n * H) + align_up_256(n * (H / static_cast<size_t>(cfg.gptq_group)) * 2) + align_up_256(n * 4);
     }
   } else {
-    b += dense(head_rows, H);
-    if (g_dense_weights_fp8 && g_decode_dense_fp6)
+    const bool kept = g_dense_weights_fp8 && g_head_checkpoint;
+    b += kept ? align_up_256(head_rows * H * 2) : dense(head_rows, H);
+    if (g_dense_weights_fp8 && g_decode_dense_fp6 && !kept)
       b += align_up_256(fp6_quant::bytes(static_cast<int64_t>(head_rows), cfg.hidden_size));
   }
   b += align_up_256(W * (cfg.norms_f32 ? 4 : 2)) + dense(r, W) + dense(W, r);      // mixer (its norm F32 on the QAD export)
@@ -1609,7 +1612,7 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
     const TensorInfo& t = lookup("lm_head.weight");
     const size_t row_bytes = static_cast<size_t>(cfg_.hidden_size) * 2;
     const int begin = geo_.lm_vocab_begin, count = geo_.lm_vocab_count;
-    if (g_dense_weights_fp8) {
+    if (g_dense_weights_fp8 && !g_head_checkpoint) {
       const int64_t H = cfg_.hidden_size;
       QuantMatrix q;
       q.rows = count;
@@ -1721,6 +1724,9 @@ void QwenLayerStream::set_dense_weights_fp8(bool on) { g_dense_weights_fp8 = on;
 void QwenLayerStream::set_decode_dense_fp6(bool on) {
   g_decode_dense_fp6 = on;
 }
+void QwenLayerStream::set_head_checkpoint(bool on) {
+  g_head_checkpoint = on;
+}
 bool QwenLayerStream::set_draft_vocab(const std::string& npy_path, std::string* err) {
   std::vector<int32_t> ids;
   std::string e;
@@ -1753,7 +1759,8 @@ bool QwenLayerStream::ngram_prestage() { return g_ngram_prestage; }
 // makes the mismatch explicit).
 // Bit 32 (2026-12-09): the compact 128 x 128 grid beside that 32 x 32 one
 // (qwen4 plan 4e) — the image carries the extra cells too.
-// Bit 64: the dense stack's 6-bit decode copies.
+// Bit 64: the dense stack's 6-bit decode copies. Bit 128: the head in the
+// checkpoint's bf16 beside the fp8 dense stack.
 // The QAD export's forms need no bit of their own: the image key already
 // folds config.json and every shard header, which differ for that
 // checkpoint, and the layout of the existing checkpoints' images is
@@ -1761,7 +1768,8 @@ bool QwenLayerStream::ngram_prestage() { return g_ngram_prestage; }
 uint64_t QwenLoaderFamily::loader_format() {
   return (g_dense_weights_fp8 ? 2 : 1) | (g_mtp_experts_bf16_fused ? 4 : 0) | 8 |
          (g_prefill_fp8_experts ? 16 | 32 : 0) |
-         (g_dense_weights_fp8 && g_decode_dense_fp6 ? 64 : 0);
+         (g_dense_weights_fp8 && g_decode_dense_fp6 ? 64 : 0) |
+         (g_dense_weights_fp8 && g_head_checkpoint ? 128 : 0);
 }
 
 void QwenLayerStream::set_prefill_fp8_experts(bool on) { g_prefill_fp8_experts = on; }

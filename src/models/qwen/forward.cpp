@@ -727,11 +727,18 @@ void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t st
   if (head_dump_ring_ != nullptr && rows >= 1 && rows <= max_decode_rows_) head_dump_record(hidden, rows, stream);
   // A decode draft's head call through the screen (kernels/draft_head.hpp):
   // the candidate blocks' logits from the served head, -inf elsewhere; the
-  // pick runs unchanged on the masked row. The verify's calls never come here.
+  // pick runs unchanged on the masked row.
   if (head_screen_site_ && !last_row_only && compact_row < 0 &&
       draft_head_.logits(draft_head_matrix(), hidden, static_cast<size_t>(H), rows,
                          logits_ + static_cast<size_t>(output_row) * lm_vocab_count_,
                          static_cast<size_t>(lm_vocab_count_), stream))
+    return;
+  // A decode walk's own rows under engine.verify_head = "screen".
+  if (head_verify_site_ && head_windows_ != nullptr && !last_row_only && compact_row < 0 &&
+      draft_head_.verify_logits(draft_head_matrix(), hidden, static_cast<size_t>(H), rows,
+                                HeadRowWindows{head_windows_, head_row_req_},
+                                logits_ + static_cast<size_t>(output_row) * lm_vocab_count_,
+                                static_cast<size_t>(lm_vocab_count_), stream))
     return;
   // Opt in to weight-tile reuse only within the configured decode envelope;
   // this bounds the optimization to verification shapes covered by its gates.
@@ -1174,7 +1181,11 @@ void QwenModel::prefetch_head(const QwenGrResident& mixer) {
   if (&mixer == &globals_.mtp_mixer && globals_.draft_head_packed.packed) {
     prefetch_add("globals_.draft_head_packed", globals_.draft_head_packed.packed, globals_.draft_head_packed.packed_bytes());
     prefetch_add("globals_.draft_head_packed.scales", globals_.draft_head_packed.scales, globals_.draft_head_packed.scale_bytes());
-  } else if (globals_.lm_head) prefetch_bf16("globals_.lm_head", globals_.lm_head, static_cast<size_t>(lm_vocab_count_) * H * 2);
+  } else if (draft_head_settings().verify && draft_head_.enabled())
+    prefetch_add("draft_head_.codes", draft_head_.codes(), draft_head_.code_bytes());
+  else if (globals_.lm_head)
+    prefetch_bf16("globals_.lm_head", globals_.lm_head,
+                  static_cast<size_t>(lm_vocab_count_) * H * 2);
   else if (globals_.lm_head_packed.packed) {
     prefetch_add("globals_.lm_head_packed", globals_.lm_head_packed.packed, globals_.lm_head_packed.packed_bytes());
     prefetch_add("globals_.lm_head_packed.scales", globals_.lm_head_packed.scales, globals_.lm_head_packed.scale_bytes());
@@ -1579,7 +1590,9 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
       if (mixed && input == 0) {
         // Project the decoder prefix together, preserving decode dispatch.
         configure_gemm_rows(count, true);
+        head_verify_site_ = true;
         lm_head_logits(h_, count, stream_, false);
+        head_verify_site_ = false;
         configure_gemm_rows(T, false);
       } else {
         for_each_kernel_group([&](int row0, int rows, bool decode, int) {
@@ -1597,7 +1610,9 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
       lm_head_logits(h_ + static_cast<size_t>(row0) * H, rows, stream_, false, -1, row0);
     });
   } else if (!run.output_spans || run.output_spans[0]) {
+    head_verify_site_ = run.decode;
     lm_head_logits(h_, T, stream_, last_row_only);
+    head_verify_site_ = false;
   }
   // The draft block's input: the last rows' hyper states into the slots'
   // windows by position (the last window rows of a prefill chunk, every
@@ -1932,7 +1947,9 @@ void QwenModel::finish_companions() {
     if (globals_.mtp_fc_embedding) bf12_.pack_and_release(globals_.mtp_fc_embedding, H, H, gemm_, stream_, release);
     if (globals_.mtp_fc_hidden) bf12_.pack_and_release(globals_.mtp_fc_hidden, H, H, gemm_, stream_, release);
   }
-  if (globals_.lm_head) bf12_.pack_and_release(globals_.lm_head, lm_vocab_count_, H, gemm_, stream_, release);
+  // engine.verify_head = "screen" rescores tokens from the bf16 rows.
+  if (globals_.lm_head && !draft_head_settings().verify)
+    bf12_.pack_and_release(globals_.lm_head, lm_vocab_count_, H, gemm_, stream_, release);
   bf12_.finish(gemm_, /*slots=*/1);
   bf12_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   bf12_.log_summary(loader_.rank(), bf12_s_);
@@ -1959,7 +1976,9 @@ size_t QwenModel::bf12_plan_bytes(const QwenTextConfig& cfg, const QwenLocalGeom
     // The hybrid: the draft layer's bf16 projections and fc matrices, the GR downs.
     return gr_down + (mtp && cfg.dense_fp8_shipped ? qsa + 2 * Bf12Companions::planned_bytes(H, H) : 0);
   }
-  size_t bytes = gr_down + Bf12Companions::planned_bytes(geo.lm_vocab_count, H);
+  size_t bytes =
+      gr_down +
+      (draft_head_settings().verify ? 0 : Bf12Companions::planned_bytes(geo.lm_vocab_count, H));
   const int64_t lk = geo.local_key_heads, lv = geo.local_value_heads, LV = lv * cfg.gdn_value_head_dim;
   const size_t gdn = Bf12Companions::planned_bytes(2 * lk * cfg.gdn_key_head_dim + LV, H) +
                      Bf12Companions::planned_bytes(LV, H) + 2 * Bf12Companions::planned_bytes(lv, H) +

@@ -23,6 +23,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1787,7 +1788,9 @@ void rank_work_mtp_lookup(int r, const QwenTextConfig& cfg, const std::string& d
 // A zero vocabulary head picks token 0 on every row. The prompt suffix ends
 // in that pending token, so lookup deterministically proposes the deliberately
 // wrong continuation. Random fixture weights do not continue repeating text.
-void write_lookup_fixture(const QwenTextConfig& cfg, const std::string& dir) {
+// The fixture with its BF16 head multiplied by 2^exponent: zeros when absent.
+void write_scaled_head_fixture(const QwenTextConfig& cfg, const std::string& dir,
+                               std::optional<int> exponent) {
   qwenfx::write_fixture_for(cfg, dir);
   std::fstream shard(fs::path(dir) / "model.safetensors",
                      std::ios::in | std::ios::out | std::ios::binary);
@@ -1797,15 +1800,27 @@ void write_lookup_fixture(const QwenTextConfig& cfg, const std::string& dir) {
   bool found = false;
   for (const auto& tensor : dgpp::qwen_expected_text_tensors(cfg)) {
     if (tensor.cls == dgpp::QwenWeightClass::LmHead) {
-      require(tensor.dtype == dgpp::DType::BF16, "lookup fixture requires a BF16 head");
-      std::vector<char> zeros(tensor.nbytes(), 0);
-      shard.seekp(static_cast<std::streamoff>(8 + header_bytes + offset));
-      shard.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+      require(tensor.dtype == dgpp::DType::BF16, "the fixture requires a BF16 head");
+      std::vector<uint16_t> head(tensor.nbytes() / 2, 0);
+      const auto at = static_cast<std::streamoff>(8 + header_bytes + offset);
+      if (exponent) {
+        shard.seekg(at);
+        shard.read(reinterpret_cast<char*>(head.data()),
+                   static_cast<std::streamsize>(tensor.nbytes()));
+        for (uint16_t& w : head)
+          w = dgpp::float_to_bf16_bits(std::ldexp(dgpp::bf16_bits_to_float(w), *exponent));
+      }
+      shard.seekp(at);
+      shard.write(reinterpret_cast<const char*>(head.data()),
+                  static_cast<std::streamsize>(tensor.nbytes()));
       found = true;
     }
     offset += tensor.nbytes();
   }
-  require(found && shard.good(), "lookup fixture head written");
+  require(found && shard.good(), "fixture head written");
+}
+void write_lookup_fixture(const QwenTextConfig& cfg, const std::string& dir) {
+  write_scaled_head_fixture(cfg, dir, std::nullopt);
 }
 
 DGPP_TEST(qwen_engines_loopback_world_2_lookup_draft_matches_mtp_decode) {
@@ -2058,6 +2073,7 @@ struct ArgmaxHeadRun {
   int mixed_batch_steps = 0;    // batched steps holding a greedy and a sampled request
   size_t sampled_row_masked = 0;  // -inf logits in a sampled slot's eager row
   size_t greedy_row_masked = 0;   // and in a plain greedy slot's
+  std::vector<float> greedy_row;  // that greedy row itself
 };
 
 static ArgmaxHeadRun argmax_head_run(const QwenTextConfig& cfg, const std::string& dir, int depth, bool compact,
@@ -2083,7 +2099,10 @@ static ArgmaxHeadRun argmax_head_run(const QwenTextConfig& cfg, const std::strin
                                         /*batch_min_live=*/2, prefix_scratch, gather_scratch,
                                         /*sampling_candidates=*/16, nullptr, /*prefix_slots=*/0, depth, compact);
     if (scheduled) graph.configure_verify_schedule(true, 1.f, .5f);
-    if (!flags) model.set_head_greedy_flags(nullptr, nullptr);
+    if (!flags) {
+      model.set_head_greedy_flags(nullptr, nullptr);
+      model.set_head_windows(nullptr);
+    }
     std::mt19937_64 rng(seed);
     std::array<int, kRequests> owner;  // slot -> its transcript, -1 closed
     owner.fill(-1);
@@ -2139,6 +2158,7 @@ static ArgmaxHeadRun argmax_head_run(const QwenTextConfig& cfg, const std::strin
       graph.drain();
       const auto& transcript = run.transcripts[static_cast<size_t>(owner[static_cast<size_t>(slot)])];
       const auto out = model.session_verify(slot, std::vector<int64_t>{transcript.back()});
+      run.greedy_row = out.logits;
       return static_cast<size_t>(std::count(out.logits.begin(), out.logits.end(), -INFINITY));
     };
 
@@ -2254,6 +2274,73 @@ DGPP_TEST(qwen_engines_argmax_head_never_changes_a_transcript) {
                     on.mixed_batch_steps,
                     static_cast<size_t>(cfg.vocab_size) - on.greedy_row_masked, cfg.vocab_size);
     }
+  }
+}
+
+// The screened verify head (engine.verify_head; DraftHead::verify_logits)
+// scores every token from the 2-bit copy and reads the served head for those
+// near a row's best. The same workload runs with the slots' windows and
+// without them, where every row reads the whole head: the greedy requests,
+// the sampled ones with a top-k (a window) and those without one or with a
+// penalty (none) must write the same tokens in every mix of the batch.
+DGPP_TEST(qwen_engines_screened_verify_head_never_changes_a_transcript) {
+  struct RestoreScreen {
+    dgpp::DraftHeadSettings settings = dgpp::draft_head_settings();
+    ~RestoreScreen() { dgpp::draft_head_configure(settings); }
+  } restore;
+  dgpp::DraftHeadSettings screen;
+  screen.blocks = 2;
+  screen.verify = true;
+  dgpp::draft_head_configure(screen);
+  const QwenTextConfig cfg = qwenfx::tiny_config();
+  const std::string dir = "qwen_engine_verify_screen_fixture";
+  // Four times the fixture's head: a row's logits then spread over 17, past
+  // the window, and the screen is off by up to 3.3, well inside it. At
+  // sixteen times it is off by 13 and transcripts do change.
+  write_scaled_head_fixture(cfg, dir, 2);
+  struct Shape {
+    int depth;
+    bool compact, scheduled;
+    const char* name;
+  };
+  const Shape shapes[] = {{1, true, false, "one draft, compacted batches"},
+                          {3, false, false, "three drafts, slot-prefix batches"},
+                          {3, false, true, "three drafts, scheduled verify depth"}};
+  for (const Shape& shape : shapes) {
+    const std::string what = std::string("screened verify head, ") + shape.name + ": ";
+    const ArgmaxHeadRun on =
+        argmax_head_run(cfg, dir, shape.depth, shape.compact, shape.scheduled, true, 182, 32);
+    const ArgmaxHeadRun off =
+        argmax_head_run(cfg, dir, shape.depth, shape.compact, shape.scheduled, false, 182, 32);
+    require(on.mixed_batch_steps > 0 && on.sampled_alone_steps > 0,
+            what + "the workload must hold a lone sampled slot past the first and a mixed batch");
+    require(on.greedy_row.size() == off.greedy_row.size() && !on.greedy_row.empty(),
+            what + "the eager rows");
+    const float best = *std::max_element(off.greedy_row.begin(), off.greedy_row.end());
+    size_t screened = 0;
+    float near = 0.f, far = 0.f;
+    for (size_t t = 0; t < on.greedy_row.size(); ++t) {
+      const float d = std::fabs(on.greedy_row[t] - off.greedy_row[t]);
+      screened += d > 1e-3f * std::fabs(best);
+      far = std::max(far, d);
+      if (off.greedy_row[t] > best - 0.5f * dgpp::kHeadScreenWindow) near = std::max(near, d);
+    }
+    DGPP_LOG_INFO(
+        "{}{} requests, {} sampled steps, {} mixed batch steps; a greedy row spreads over {:.1f} "
+        "and holds "
+        "{} of {} logits from the screen, off by up to {:.2f}; the largest change near its best is "
+        "{:.5f}",
+        what, on.transcripts.size(), on.sampled_steps, on.mixed_batch_steps,
+        best - *std::min_element(off.greedy_row.begin(), off.greedy_row.end()), screened,
+        on.greedy_row.size(), far, near);
+    require(near < 1e-3f * std::fabs(best),
+            what + "a logit near the best is not the served head's");
+    require(screened > 0, what + "the fixture never reads the screen");
+    size_t changed = 0;
+    for (size_t i = 0; i < on.transcripts.size(); ++i)
+      changed += on.transcripts[i] != off.transcripts.at(i);
+    require(changed == 0, what + std::to_string(changed) + " of " +
+                              std::to_string(on.transcripts.size()) + " transcripts changed");
   }
 }
 

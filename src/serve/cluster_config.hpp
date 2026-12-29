@@ -123,6 +123,13 @@ struct ClusterConfig {
     // differ. draft_head_blocks: the candidate cap, 1..64.
     std::string draft_head = "exact";
     int draft_head_blocks = 32;
+    // The verify's head read over the same 2-bit copy (needs draft_head
+    // screen; the Qwen4 family at one rank): "exact" scores every token from
+    // the served head; "screen" keeps the head in the checkpoint's bf16, reads
+    // the copy for every token and the bf16 rows for the tokens near each
+    // row's best. A request that needs the whole distribution (logprobs,
+    // penalties, a bias, a grammar, no top-k or min-p) still reads the whole head.
+    std::string verify_head = "exact";
     // The MTP draft layer's routed-expert layout: "fp8" (the default:
     // per-expert FP8 tensors as the NVIDIA release ships) or "bf16_fused"
     // (the RadixArk release: all 512 experts stacked as fused BF16

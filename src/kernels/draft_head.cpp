@@ -6,6 +6,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "kernels/mma_gemv.hpp"
 
 namespace dgpp {
 namespace {
@@ -123,6 +124,14 @@ bool DraftHead::logits(const HeadMatrix& head, const uint16_t* hidden, size_t st
   if (head.n != screen_.n || head.k != screen_.k)
     throw std::invalid_argument("DraftHead::logits: the head's shape is not the screen's");
   if (out_stride == 0) out_stride = static_cast<size_t>(screen_.n);
+  if (g_settings.verify && head.bf16 != nullptr && head.fp8 == nullptr && head.packq == nullptr) {
+    // The verify's form: single tokens near each row's best in place of whole
+    // candidate blocks, under a tenth of the head bytes.
+    launch_head_screen_rows_bf16(screen_, scratch_, head.bf16, hidden, stride, rows,
+                                 HeadRowWindows{nullptr, nullptr, kHeadScreenDraftWindow}, out,
+                                 out_stride, stream);
+    return true;
+  }
   launch_head_screen(screen_, scratch_, hidden, stride, rows, kHeadScreenDelta, stream);
   if (head.fp8 != nullptr && head.fp8->payload != nullptr)
     launch_head_rescore_fp8(screen_, scratch_, *head.fp8, hidden, stride, rows, out, out_stride, stream);
@@ -134,6 +143,27 @@ bool DraftHead::logits(const HeadMatrix& head, const uint16_t* hidden, size_t st
     launch_head_rescore_bf16(screen_, scratch_, head.bf16, hidden, stride, rows, out, out_stride, stream);
   else
     throw std::invalid_argument("DraftHead::logits: the head's form has no rescore");
+  return true;
+}
+
+bool DraftHead::verify_logits(const HeadMatrix& head, const uint16_t* hidden, size_t stride,
+                              int rows, const HeadRowWindows& windows, float* out,
+                              size_t out_stride, cudaStream_t stream) {
+  if (!g_settings.verify || blocks_ <= 0 || rows <= 0 || rows > max_rows_) return false;
+  if (head.bf16 == nullptr || head.fp8 != nullptr || head.packq != nullptr) return false;
+  if (head.n != screen_.n || head.k != screen_.k)
+    throw std::invalid_argument("DraftHead::verify_logits: the head's shape is not the screen's");
+  // The whole head first: it writes every row of its chunk, and the screen
+  // then writes the rows with a window over it, so a row's values are its own
+  // request's whatever shares the call.
+  launch_head_screen_gate(scratch_, windows, rows, stream);
+  for (int first = 0; first < rows; first += kHeadScreenGateRows)
+    launch_mma_gemv_bf16_f32_gated(hidden + static_cast<size_t>(first) * stride, stride, head.bf16,
+                                   out + static_cast<size_t>(first) * out_stride,
+                                   std::min(kHeadScreenGateRows, rows - first), head.n, head.k,
+                                   out_stride, scratch_.skip + first / kHeadScreenGateRows, stream);
+  launch_head_screen_rows_bf16(screen_, scratch_, head.bf16, hidden, stride, rows, windows, out,
+                               out_stride, stream);
   return true;
 }
 

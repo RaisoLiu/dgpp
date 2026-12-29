@@ -448,8 +448,14 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
         R"({"model":"m","nodes":["h"],"engine":{"draft_head":")" + mode + R"(","draft_head_blocks":48}})", "t");
     require(dh.engine.draft_head == mode && dh.engine.draft_head_blocks == 48, "draft_head accepts " + mode);
   }
-  // The decode rows' dense form and the block drafter's 6-bit matrices.
-  require(c.engine.decode_dense == "auto", "the 6-bit forms are opt-in");
+  // The verify's head read, the decode rows' dense form and the block drafter's 6-bit matrices.
+  require(c.engine.verify_head == "exact" && c.engine.decode_dense == "auto",
+          "the 6-bit forms and the verify's screen are opt-in");
+  for (const std::string mode : {"exact", "screen"})
+    require(dgpp::serve::parse_cluster_config(
+                R"({"model":"m","nodes":["h"],"engine":{"verify_head":")" + mode + R"("}})", "t")
+                    .engine.verify_head == mode,
+            "verify_head accepts " + mode);
   for (const std::string mode : {"auto", "fp6"})
     require(dgpp::serve::parse_cluster_config(
                 R"({"model":"m","nodes":["h"],"engine":{"decode_dense":")" + mode + R"("}})", "t")
@@ -734,6 +740,8 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
        "'engine.qwen4_fp8_batch_parity' must be true or false"},
       {R"({"model":"m","nodes":["h"],"engine":{"draft_head":"auto"}})",
        "'engine.draft_head' must be \"exact\" or \"screen\""},
+      {R"({"model":"m","nodes":["h"],"engine":{"verify_head":"auto"}})",
+       "'engine.verify_head' must be \"exact\" or \"screen\""},
       {R"({"model":"m","nodes":["h"],"engine":{"decode_dense":"fp8"}})",
        "'engine.decode_dense' must be \"auto\" or \"fp6\""},
       {R"({"model":"m","nodes":["h"],"engine":{"draft_head_blocks":0}})",

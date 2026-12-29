@@ -370,6 +370,7 @@ void test_settings_handshake() {
   sent.mtp_schedule_best_option = true;
   sent.mtp_schedule_drawn = true;
   sent.mtp_schedule_calibrate = true;
+  sent.verify_head = "screen";
   sent.decode_dense = "fp6";
   sent.prefill_chunk_tokens = 2048;
   sent.decode_attention_runs = false;
@@ -424,7 +425,8 @@ void test_settings_handshake() {
     require(got.mtp_schedule_best_option, "the expected-gain choice of depth must cross the wire");
     require(got.mtp_schedule_drawn, "the schedule for drawn drafts must cross the wire");
     require(got.mtp_schedule_calibrate, "the schedule's fit must cross the wire");
-    require(got.decode_dense == "fp6", "the decode rows' dense form must cross the wire");
+    require(got.verify_head == "screen" && got.decode_dense == "fp6",
+            "the verify's head read and the decode rows' dense form must cross the wire");
     require(got.prefill_chunk_tokens == 2048, "the prefill chunk must cross the wire");
     require(!got.decode_attention_runs, "the decode attention's shared walk, turned off, must cross the wire");
     require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");
@@ -894,17 +896,20 @@ void test_journal_codec() {
       // Off, these keys leave the record and the identity as they were before them.
       auto base = ws;
       base.mtp_schedule_calibrate = false;
+      base.verify_head = "exact";
       base.decode_dense = "auto";
       const std::string record = dgpp::serve::encode_journal_settings(base);
-      for (const char* key : {"\"mscal\"", "\"dcd\""})
+      for (const char* key : {"\"mscal\"", "\"vh\"", "\"dcd\""})
         require(record.find(key) == std::string::npos, "codec: a default key is not emitted");
-      std::vector<dgpp::serve::WorldSettings> changed(2, base);
+      std::vector<dgpp::serve::WorldSettings> changed(3, base);
       changed[0].mtp_schedule_calibrate = true;
-      changed[1].decode_dense = "fp6";
+      changed[1].verify_head = "screen";
+      changed[2].decode_dense = "fp6";
       for (const auto& w : changed) {
         require(dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(w))
                         .world_settings == w,
-                "codec: the schedule's fit and the decode dense form round-trip");
+                "codec: the schedule's fit, the verify's head read and the decode dense form "
+                "round-trip");
         require(canonical_world_config(w, 0) != canonical_world_config(base, 0),
                 "each must have its own cache identity");
       }

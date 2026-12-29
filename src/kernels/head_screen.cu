@@ -255,12 +255,11 @@ __global__ void __launch_bounds__(kB) head_screen_rms_blk_kernel(const float* __
 // ---------------------------------------------------------------------------
 // The prep: one CTA per activation row. smem: [k] f32, then the reductions.
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(kPrepThreads) head_screen_prep_kernel(const uint16_t* __restrict__ act,
-                                                                        size_t act_stride,
-                                                                        const int8_t* __restrict__ sign, int k,
-                                                                        int8_t* __restrict__ xq,
-                                                                        float* __restrict__ xmeta,
-                                                                        uint16_t* __restrict__ rotated) {
+__global__ void __launch_bounds__(kPrepThreads)
+    head_screen_prep_kernel(const uint16_t* __restrict__ act, size_t act_stride,
+                            const int8_t* __restrict__ sign, int k, int8_t* __restrict__ xq,
+                            float* __restrict__ xmeta, uint16_t* __restrict__ rotated,
+                            HeadRowWindows windows) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) float xs[];
   float* red = xs + k;
@@ -299,7 +298,7 @@ __global__ void __launch_bounds__(kPrepThreads) head_screen_prep_kernel(const ui
     xmeta[row * 4 + 0] = scale;
     xmeta[row * 4 + 1] = static_cast<float>(sum);
     xmeta[row * 4 + 2] = sqrtf(ss);
-    xmeta[row * 4 + 3] = 0.f;
+    xmeta[row * 4 + 3] = windows.of(row);
   }
 }
 
@@ -365,12 +364,11 @@ __global__ void __launch_bounds__(256) head_screen_bf16_kernel(
 // flight per thread.
 // ---------------------------------------------------------------------------
 template <int kRows>
-__global__ void __launch_bounds__(kB) head_screen_screen_kernel(const uint32_t* __restrict__ codes,
-                                                                const float* __restrict__ step,
-                                                                const int8_t* __restrict__ xq,
-                                                                const float* __restrict__ xmeta, int n, int k,
-                                                                int row0, int rows_in, int nb,
-                                                                float* __restrict__ bmax) {
+__global__ void __launch_bounds__(kB)
+    head_screen_screen_kernel(const uint32_t* __restrict__ codes, const float* __restrict__ step,
+                              const int8_t* __restrict__ xq, const float* __restrict__ xmeta, int n,
+                              int k, int row0, int rows_in, int nb, float* __restrict__ bmax,
+                              float* __restrict__ logits, size_t logits_stride) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) int8_t sx8[];
   __shared__ float red[kB / 32][kRows];
@@ -437,6 +435,8 @@ __global__ void __launch_bounds__(kB) head_screen_screen_kernel(const uint32_t* 
       float v = -INFINITY;
       if (col < n && r < rows_in)
         v = __fmul_rn(__fmul_rn(__fmul_rn(xs_r[r], st), 0.5f), static_cast<float>(acc[r] - 3 * xsum[r]));
+      if (logits != nullptr && col < n && r < rows_in && xmeta[(row0 + r) * 4 + 3] > 0.f)
+        logits[static_cast<size_t>(row0 + r) * logits_stride + col] = v;
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
       if ((t & 31) == 0) red[t >> 5][r] = v;
@@ -480,9 +480,12 @@ constexpr size_t screen_mma_smem(int rows, int k) {
 }
 
 template <int G8, bool Panel = false>
-__global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kernel(
-    const uint32_t* __restrict__ codes, const float* __restrict__ step, const int8_t* __restrict__ xq,
-    const float* __restrict__ xmeta, int n, int k, int row0, int rows_in, int nb, float* __restrict__ bmax) {
+__global__ void __launch_bounds__(kScreenMmaThreads)
+    head_screen_screen_mma_kernel(const uint32_t* __restrict__ codes,
+                                  const float* __restrict__ step, const int8_t* __restrict__ xq,
+                                  const float* __restrict__ xmeta, int n, int k, int row0,
+                                  int rows_in, int nb, float* __restrict__ bmax,
+                                  float* __restrict__ logits, size_t logits_stride) {
   dgpp_pdl_wait();
   constexpr int R = 8 * G8;
   constexpr int kAhead = 8;  // code words in flight a lane
@@ -572,6 +575,8 @@ __global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kern
         float v = -INFINITY;
         if (col < n && r < rows_in)
           v = __fmul_rn(__fmul_rn(__fmul_rn(sxs[r], st), 0.5f), static_cast<float>(sacc[r * kB + t] - 3 * ssum[r]));
+        if (logits != nullptr && col < n && r < rows_in && xmeta[(row0 + r) * 4 + 3] > 0.f)
+          logits[static_cast<size_t>(row0 + r) * logits_stride + col] = v;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
         if ((t & 31) == 0) red[(t >> 5) * R + r] = v;
@@ -718,6 +723,85 @@ __global__ void __launch_bounds__(kB) head_screen_rescore_kernel(const int32_t* 
       bf12_gemv::row_dots<1, 2>(w.bf12.packed, w.bf12.rows, w.bf12.esc, w.bf12.raw, col, k, w.bf12_row_bytes, sx16,
                                 lane, acc);
     }
+    if (lane == 0) o[col] = acc[0];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Whole rows through the screen (launch_head_screen_rows_bf16). A row with a
+// window keeps the screen's value of every token, and a token whose value lies
+// within the window of the row's best takes the served head's own logit (the
+// rescore's row chain). A row without one is not touched.
+// ---------------------------------------------------------------------------
+__global__ void head_screen_gate_kernel(HeadRowWindows windows, int first, int rows,
+                                        int32_t* __restrict__ skip) {
+  dgpp_pdl_wait();
+  const int c = threadIdx.x;
+  if (c * kHeadScreenGateRows >= rows) return;
+  int all = 1;
+  for (int r = c * kHeadScreenGateRows; r < min(rows, (c + 1) * kHeadScreenGateRows); ++r)
+    all &= windows.of(first + r) > 0.f ? 1 : 0;
+  skip[c] = all;
+}
+
+// xmeta[3]: the row's window in, the lowest screen value it reads exactly out
+// (+inf for a row without a window: the refine leaves it). A row unsure of its
+// token has thousands within the window: it reads the best kHeadScreenRowTokens
+// of them, counted in steps of a 64th of the window.
+__global__ void __launch_bounds__(kSelectThreads)
+    head_screen_floor_kernel(const float* __restrict__ bmax, int nb, const float* __restrict__ out,
+                             size_t out_stride, int n, float* __restrict__ xmeta) {
+  dgpp_pdl_wait();
+  __shared__ float red[kSelectThreads / 32];
+  __shared__ int sums[kSelectThreads / 32], bins[kHeadScreenFloorBins];
+  const int row = blockIdx.x, t = threadIdx.x;
+  const float window = xmeta[row * 4 + 3];
+  const float* bm = bmax + static_cast<size_t>(row) * nb;
+  float m = -INFINITY;
+  for (int i = t; i < nb; i += kSelectThreads) m = fmaxf(m, bm[i]);
+  m = block_max(m, red, t, kSelectThreads);
+  float floor_value = window > 0.f ? m - window : INFINITY;
+  int blocks = 0;
+  for (int i = t; i < nb; i += kSelectThreads) blocks += bm[i] >= floor_value ? 1 : 0;
+  if (t < kHeadScreenFloorBins) bins[t] = 0;
+  if (block_sum_int(blocks, sums, t, kSelectThreads) * kB > kHeadScreenRowTokens) {
+    const float* o = out + static_cast<size_t>(row) * out_stride;
+    const float bins_a_nat = static_cast<float>(kHeadScreenFloorBins) / window;
+    for (int i = t; i < n; i += kSelectThreads) {
+      const float v = o[i];
+      if (v >= floor_value)
+        atomicAdd(&bins[min(static_cast<int>((m - v) * bins_a_nat), kHeadScreenFloorBins - 1)], 1);
+    }
+    __syncthreads();
+    if (t == 0) {
+      int count = bins[0], b = 1;
+      while (b < kHeadScreenFloorBins && count + bins[b] <= kHeadScreenRowTokens) count += bins[b++];
+      if (b < kHeadScreenFloorBins) floor_value = m - static_cast<float>(b) / bins_a_nat;
+    }
+  }
+  if (t == 0) xmeta[row * 4 + 3] = floor_value;
+}
+
+__global__ void __launch_bounds__(kB)
+    head_screen_refine_kernel(const float* __restrict__ bmax, const float* __restrict__ xmeta,
+                              const uint16_t* __restrict__ act, size_t act_stride,
+                              const uint16_t* __restrict__ w, int n, int k, float* __restrict__ out,
+                              size_t out_stride) {
+  dgpp_pdl_wait();
+  extern __shared__ __align__(16) uint16_t sx16[];
+  const int b = blockIdx.x, row = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const float floor_value = xmeta[row * 4 + 3];
+  if (!(bmax[static_cast<size_t>(row) * gridDim.x + b] >= floor_value)) return;
+  float* o = out + static_cast<size_t>(row) * out_stride;
+  gemv::stage_activations<1>(act + static_cast<size_t>(row) * act_stride, act_stride, k, sx16);
+  __syncthreads();
+  for (int i = 0; i < 32; ++i) {
+    const int col = b * kB + warp * 32 + i;
+    if (col >= n) break;
+    if (!(o[col] >= floor_value)) continue;
+    float acc[1];
+    bf16_gemv::row_dots<1>(w + static_cast<size_t>(col) * k, sx16, k, lane, acc);
+    __syncwarp();
     if (lane == 0) o[col] = acc[0];
   }
 }
@@ -990,14 +1074,16 @@ constexpr size_t screen_smem_total(int rows, int k) {
 }
 
 template <int kRows>
-void screen_chunk(const HeadScreen& s, const HeadScreenScratch& sc, int row0, int rows_in, cudaStream_t stream) {
+void screen_chunk(const HeadScreen& s, const HeadScreenScratch& sc, int row0, int rows_in,
+                  cudaStream_t stream, float* logits, size_t logits_stride) {
   const size_t smem = static_cast<size_t>(kRows) * s.k;
   if (screen_smem_total(kRows, s.k) > kScreenSmemMax)
     throw std::invalid_argument("head_screen: the row chunk's staged rows exceed shared memory");
   // 48 SMs x 8 resident CTAs: every CTA walks ~5 blocks of the 1,940 at the full head.
   const int grid = std::min(s.nb, 384);
-  head_screen_screen_kernel<kRows><<<grid, kB, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0,
-                                                               rows_in, s.nb, sc.bmax);
+  head_screen_screen_kernel<kRows><<<grid, kB, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta,
+                                                               s.n, s.k, row0, rows_in, s.nb,
+                                                               sc.bmax, logits, logits_stride);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1016,24 +1102,29 @@ int screen_mma_rows(int k, int limit) {
   return 0;
 }
 
-void screen_mma_chunk(const HeadScreen& s, const HeadScreenScratch& sc, int row0, int rows_in, cudaStream_t stream) {
+void screen_mma_chunk(const HeadScreen& s, const HeadScreenScratch& sc, int row0, int rows_in,
+                      cudaStream_t stream, float* logits, size_t logits_stride) {
   const int g8 = (rows_in + 7) / 8;
   const size_t smem = screen_mma_smem(8 * g8, s.k);
   // Two resident CTAs an SM while two fit its shared memory, else one. Each
   // walks the blocks.
   const int grid = std::min(s.nb, smem * 2 <= 96 * 1024 ? 96 : 48);
   if (g8 == 1)
-    head_screen_screen_mma_kernel<1><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
-                                                                                row0, rows_in, s.nb, sc.bmax);
+    head_screen_screen_mma_kernel<1><<<grid, kScreenMmaThreads, smem, stream>>>(
+        s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, rows_in, s.nb, sc.bmax, logits,
+        logits_stride);
   else if (g8 == 2)
-    head_screen_screen_mma_kernel<2><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
-                                                                                row0, rows_in, s.nb, sc.bmax);
+    head_screen_screen_mma_kernel<2><<<grid, kScreenMmaThreads, smem, stream>>>(
+        s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, rows_in, s.nb, sc.bmax, logits,
+        logits_stride);
   else if (g8 == 3)
-    head_screen_screen_mma_kernel<3><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
-                                                                                row0, rows_in, s.nb, sc.bmax);
+    head_screen_screen_mma_kernel<3><<<grid, kScreenMmaThreads, smem, stream>>>(
+        s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, rows_in, s.nb, sc.bmax, logits,
+        logits_stride);
   else
-    head_screen_screen_mma_kernel<4><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
-                                                                                row0, rows_in, s.nb, sc.bmax);
+    head_screen_screen_mma_kernel<4><<<grid, kScreenMmaThreads, smem, stream>>>(
+        s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, rows_in, s.nb, sc.bmax, logits,
+        logits_stride);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1126,6 +1217,7 @@ size_t head_screen_scratch_bytes(int rows, int k, int nb, int cap) {
   bytes += align_up(static_cast<size_t>(rows) * 16, 256);             // xmeta
   bytes += align_up(static_cast<size_t>(rows) * nb * 4, 256);         // bmax
   bytes += align_up(static_cast<size_t>(rows) * cap * 4, 256);        // cand
+  bytes += align_up(static_cast<size_t>(head_screen_gates(rows)) * 4, 256);  // skip
   return bytes;
 }
 
@@ -1143,6 +1235,8 @@ HeadScreenScratch head_screen_scratch_carve(void* storage, int rows, int k, int 
   sc.bmax = reinterpret_cast<float*>(p);
   p += align_up(static_cast<size_t>(rows) * nb * 4, 256);
   sc.cand = reinterpret_cast<int32_t*>(p);
+  p += align_up(static_cast<size_t>(rows) * cap * 4, 256);
+  sc.skip = reinterpret_cast<int32_t*>(p);
   return sc;
 }
 
@@ -1163,12 +1257,15 @@ bool head_screen_opt_in_wide() {
   return ok;
 }
 
-void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* act, size_t act_stride,
-                        int rows, float delta, cudaStream_t stream, HeadScreenSums sums) {
+namespace {
+// prep + screen: the block maxima, and with `logits` every token's value in
+// the rows that have a window.
+void screen_sums(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* act,
+                 size_t act_stride, int rows, cudaStream_t stream, HeadScreenSums sums,
+                 const HeadRowWindows& windows, float* logits, size_t logits_stride) {
   if (rows <= 0 || rows > sc.rows) throw std::invalid_argument("launch_head_screen: rows");
-  if (!(delta >= 0.f)) throw std::invalid_argument("launch_head_screen: delta");
   head_screen_prep_kernel<<<rows, kPrepThreads, static_cast<size_t>(s.k) * 4 + 64, stream>>>(
-      act, act_stride, s.sign, s.k, sc.xq, sc.xmeta, s.bf16_rotation);
+      act, act_stride, s.sign, s.k, sc.xq, sc.xmeta, s.bf16_rotation, windows);
   DGPP_CUDA_OK(cudaGetLastError());
   // More than eight rows take the tensor-core sums when a launch of that
   // form holds sixteen rows or more at this width: the dp4a sums are
@@ -1196,7 +1293,8 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
         constexpr size_t bytes = screen_mma_smem(8 * Groups, 256 + 16);
         static_assert(bytes <= kScreenSmemMax);
         head_screen_screen_mma_kernel<Groups, true><<<s.nb, kScreenMmaThreads, bytes, stream>>>(
-            s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, count, s.nb, sc.bmax);
+            s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, count, s.nb, sc.bmax, logits,
+            logits_stride);
         DGPP_CUDA_OK(cudaGetLastError());
       };
       if (count <= 8) run.template operator()<1>();
@@ -1205,7 +1303,7 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
     }
   } else if (mma_rows > 0) {
     for (int row0 = 0; row0 < rows; row0 += mma_rows)
-      screen_mma_chunk(s, sc, row0, std::min(mma_rows, rows - row0), stream);
+      screen_mma_chunk(s, sc, row0, std::min(mma_rows, rows - row0), stream, logits, logits_stride);
   } else {
     // Rows per dp4a launch: the most of 16 / 8 / 4 whose int8 rows and the
     // reduction array fit the smem ceiling (16 up to 2944 wide, 8 up to 6016,
@@ -1214,16 +1312,60 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
     while (chunk > 1 && screen_smem_total(chunk, s.k) > kScreenSmemMax) chunk >>= 1;
     for (int row0 = 0; row0 < rows; row0 += chunk) {
       const int rows_in = std::min(chunk, rows - row0);
-      if (rows_in <= 1) screen_chunk<1>(s, sc, row0, rows_in, stream);
-      else if (rows_in <= 2) screen_chunk<2>(s, sc, row0, rows_in, stream);
-      else if (rows_in <= 4) screen_chunk<4>(s, sc, row0, rows_in, stream);
-      else if (rows_in <= 8) screen_chunk<8>(s, sc, row0, rows_in, stream);
-      else screen_chunk<16>(s, sc, row0, rows_in, stream);
+      if (rows_in <= 1)
+        screen_chunk<1>(s, sc, row0, rows_in, stream, logits, logits_stride);
+      else if (rows_in <= 2)
+        screen_chunk<2>(s, sc, row0, rows_in, stream, logits, logits_stride);
+      else if (rows_in <= 4)
+        screen_chunk<4>(s, sc, row0, rows_in, stream, logits, logits_stride);
+      else if (rows_in <= 8)
+        screen_chunk<8>(s, sc, row0, rows_in, stream, logits, logits_stride);
+      else
+        screen_chunk<16>(s, sc, row0, rows_in, stream, logits, logits_stride);
     }
   }
+}
+}  // namespace
+
+void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* act,
+                        size_t act_stride, int rows, float delta, cudaStream_t stream,
+                        HeadScreenSums sums) {
+  if (!(delta >= 0.f)) throw std::invalid_argument("launch_head_screen: delta");
+  screen_sums(s, sc, act, act_stride, rows, stream, sums, HeadRowWindows{}, nullptr, 0);
   const size_t smem = static_cast<size_t>(s.nb) * 12 + sizeof(ArgMax) * (kSelectThreads / 32);
   head_screen_select_kernel<<<rows, kSelectThreads, smem, stream>>>(sc.bmax, s.rms_blk, sc.xmeta, s.nb, sc.cap, delta,
                                                                     sc.cand);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_head_screen_gate(const HeadScreenScratch& sc, const HeadRowWindows& windows, int rows,
+                             cudaStream_t stream) {
+  if (rows <= 0 || rows > sc.rows || (windows.window != nullptr && windows.row_request == nullptr))
+    throw std::invalid_argument("launch_head_screen_gate: rows / windows");
+  const int gates = head_screen_gates(rows);
+  for (int c = 0; c < gates; c += 256) {
+    const int first = c * kHeadScreenGateRows;
+    head_screen_gate_kernel<<<1, 256, 0, stream>>>(windows, first, rows - first, sc.skip + c);
+    DGPP_CUDA_OK(cudaGetLastError());
+  }
+}
+
+void launch_head_screen_rows_bf16(const HeadScreen& s, const HeadScreenScratch& sc,
+                                  const uint16_t* w, const uint16_t* act, size_t act_stride,
+                                  int rows, const HeadRowWindows& windows, float* out,
+                                  size_t out_stride, cudaStream_t stream, HeadScreenSums sums) {
+  if (w == nullptr || out == nullptr || out_stride < static_cast<size_t>(s.n))
+    throw std::invalid_argument("launch_head_screen_rows_bf16: head / output");
+  if (windows.window != nullptr && windows.row_request == nullptr)
+    throw std::invalid_argument("launch_head_screen_rows_bf16: windows");
+  if (s.bf16_rotation != nullptr)
+    throw std::invalid_argument("launch_head_screen_rows_bf16: a bf16-row screen");
+  screen_sums(s, sc, act, act_stride, rows, stream, sums, windows, out, out_stride);
+  head_screen_floor_kernel<<<rows, kSelectThreads, 0, stream>>>(sc.bmax, s.nb, out, out_stride, s.n,
+                                                                sc.xmeta);
+  DGPP_CUDA_OK(cudaGetLastError());
+  head_screen_refine_kernel<<<dim3(s.nb, rows), kB, static_cast<size_t>(s.k) * 2 + 16, stream>>>(
+      sc.bmax, sc.xmeta, act, act_stride, w, s.n, s.k, out, out_stride);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

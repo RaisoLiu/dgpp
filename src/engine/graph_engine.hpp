@@ -42,6 +42,7 @@
 #include "engine/tp_bus.hpp"
 #include "engine/verify_schedule.hpp"
 #include "kernels/device_copy.hpp"
+#include "kernels/head_screen.hpp"
 #include "kernels/spec_step.hpp"
 #include "net/bus_kernel.hpp"
 #include "net/collective_bus.hpp"
@@ -440,6 +441,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         DGPP_CUDA_OK(cudaMemset(d_head_greedy_, 0, static_cast<size_t>(slots_) * 2));
         if constexpr (requires { model_->set_head_greedy_flags(d_head_greedy_, d_head_greedy_ + slots_); })
           model_->set_head_greedy_flags(d_head_greedy_, d_head_greedy_ + slots_);
+        // The slots' head windows (kernels/head_screen.hpp HeadRowWindows),
+        // written with the specs; a family whose verify reads the whole head
+        // ignores the setter.
+        DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_head_windows_),
+                                static_cast<size_t>(slots_) * sizeof(float)));
+        DGPP_CUDA_OK(cudaMemset(d_head_windows_, 0, static_cast<size_t>(slots_) * sizeof(float)));
+        if constexpr (requires { model_->set_head_windows(d_head_windows_); })
+          model_->set_head_windows(d_head_windows_);
         DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_counts_),
                                 sizeof(int32_t) * slots_ * vocab_));
         DGPP_CUDA_OK(cudaMemset(d_counts_, 0, sizeof(int32_t) * slots_ * vocab_));
@@ -734,6 +743,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (d_conf_seq_) cudaFree(d_conf_seq_);
     if (d_draft_specs_) cudaFree(d_draft_specs_);
     if (d_head_greedy_) cudaFree(d_head_greedy_);
+    if (d_head_windows_) cudaFree(d_head_windows_);
     if (d_draft_conf_) cudaFree(d_draft_conf_);
   }
   GraphEngineAdapter(const GraphEngineAdapter&) = delete;
@@ -4791,6 +4801,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            !bias_[static_cast<size_t>(req)].empty();
   }
 
+  // How far below a row's best this request reads exact logits: 0 for a
+  // request that needs every one of them (logprobs, penalties, a bias, a
+  // grammar, or a draw that neither top-k nor min-p cuts short). The window
+  // widens with the temperature, so a token outside it always has under
+  // exp(-kHeadScreenWindow) of the best token's drawn probability.
+  float head_window(int req) const {
+    if (!full_path_slot(req)) return kHeadScreenWindow;
+    const sample::Params& p = params_[static_cast<size_t>(req)];
+    const bool truncated = (p.top_k > 0 && p.top_k <= kHeadScreenWindowTopK) || p.min_p > 0.0f;
+    if (!sampled_slot(req) || !truncated || report_[static_cast<size_t>(req)] ||
+        p.repetition_penalty != 1.0f || p.frequency_penalty != 0.0f || p.presence_penalty != 0.0f ||
+        grammar_[static_cast<size_t>(req)] != nullptr || !bias_[static_cast<size_t>(req)].empty())
+      return 0.0f;
+    return kHeadScreenWindow * std::max(1.0f, p.temperature);
+  }
+
   void push_spec(int req, const SampleSpec& spec) {
     h_specs_[req] = spec;
     DGPP_CUDA_OK(cudaMemcpyAsync(d_specs_ + req, h_specs_ + req,
@@ -4804,6 +4830,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const uint8_t gd = (g != 0 && !draft_full_path_) ? 1 : 0;
       DGPP_CUDA_OK(cudaMemcpyAsync(d_head_greedy_ + req, &g, 1, cudaMemcpyHostToDevice, model_->stream()));
       DGPP_CUDA_OK(cudaMemcpyAsync(d_head_greedy_ + slots_ + req, &gd, 1, cudaMemcpyHostToDevice, model_->stream()));
+    }
+    float window = 0.0f;  // read by the copy until the synchronize below
+    if (d_head_windows_ != nullptr) {
+      window = head_window(req);
+      DGPP_CUDA_OK(cudaMemcpyAsync(d_head_windows_ + req, &window, sizeof(float),
+                                   cudaMemcpyHostToDevice, model_->stream()));
     }
     if (d_draft_specs_ != nullptr) {
       // The draft picks' spec: the slot's, reporting logprobs when the
@@ -5113,6 +5145,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   bool draft_full_path_ = false;
   SampleSpec* d_draft_specs_ = nullptr;  // device [slots]: the draft picks' specs
   uint8_t* d_head_greedy_ = nullptr;     // device [2][slots]: the verify's and the draft's argmax-only flags
+  float* d_head_windows_ = nullptr;      // device [slots]: head_window
   float* d_draft_conf_ = nullptr;        // device [slots][conf_rows_]: the gathered logits
   std::vector<bool> live_;
   std::vector<bool> prefill_only_;  // the prefill pick exhausts this admission's output budget
