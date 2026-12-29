@@ -23,14 +23,20 @@ step reads most:
 
 | Weights | Form at load | Key |
 |---|---|---|
-| Dense projections and output head | FP8, one scale for each 128 × 128 block | `dense_weights` |
-| The drafter's block matrices | FP8, the same form | `dflash_weights` |
+| Dense projections, for prefill | FP8, one scale for each 128 × 128 block | `dense_weights` |
+| Dense projections, for decode | a 6-bit copy, one scale for each row and 32 columns | `decode_dense` |
+| The drafter's block matrices | 6 bits, the same form | `dflash_weights` |
+| Output head | BF16 as shipped, read through a 2-bit copy | `draft_head`, `verify_head` |
+
+The [head's screen](../mtp.md#the-verify-head-through-the-screen) scores
+every token with the 2-bit copy and the tokens near the best again from the
+BF16 rows. That is closer to the checkpoint's head than an FP8 head is.
 
 ## Serving
 
 | Template | Nodes | Draft | K/V pool | Slots | Memory plan |
 |---|---|---|---|---|---|
-| [`cluster_qwen4-35b-a3b_nvfp4_w1`](../../deploy/cluster_qwen4-35b-a3b_nvfp4_w1.example.json) | 1 | DFlash2, 1 to 7 drafts | 1,048,576 tokens, FP8 | 8 | 56.96 GiB |
+| [`cluster_qwen4-35b-a3b_nvfp4_w1`](../../deploy/cluster_qwen4-35b-a3b_nvfp4_w1.example.json) | 1 | DFlash2, 1 to 7 drafts | 1,048,576 tokens, FP8 | 8 | 58.77 GiB |
 
 The template names the model `Qwen4-35B-A3B`. `--no-dflash` serves it without
 a draft.
@@ -52,12 +58,19 @@ mix of prompts.
 
 A pass verifies the drafts whose predicted chance of being reached pays for
 their row (`mtp_schedule`), for sampled requests as well
-(`mtp_schedule_drawn`).
+(`mtp_schedule_drawn`). The prediction is the drafter's own certainty, which
+is too high, so the template fits it to the measured acceptance while it
+serves (`mtp_schedule_calibrate`).
 
 ## Validation
 
-- With eight slots the template scored 153/164 on HumanEval, 297/300 on GSM8K
+- With eight slots the template scored 154/164 on HumanEval, 294/300 on GSM8K
   and 99/100 on schema extraction.
+- On 48 prompts decoded greedily with `logprobs`, the next-token distributions
+  differ from those of the same release with BF16 dense weights and head by a
+  total variation of 3.6 % on average. The FP8 release's one-Spark template
+  differs from its own BF16 form by 3.7 %. Such a request reads the whole BF16
+  head. The screen that other requests read adds 0.007 %.
 - The API check and the image check pass.
 - In the isolation check, a request alone and the same request beside seven
   others produced different text at equal token counts, as on the FP8
@@ -73,8 +86,8 @@ reply. Cold prefill is `serve_prefill_probe.py`'s median of three.
 
 | | One Spark |
 |---|---|
-| C1 decode, tokens/s | 83.7–190.1 |
-| C2 decode, tokens/s | 124.3–295.7 |
-| C4 decode, tokens/s | 188.3–312.7 |
-| C8 decode, tokens/s | 259.0–420.1 |
-| Cold prefill at 2K / 8K / 32K, seconds | 0.650 / 2.447 / 9.892 |
+| C1 decode, tokens/s | 104.0–255.4 |
+| C2 decode, tokens/s | 150.9–369.4 |
+| C4 decode, tokens/s | 218.3–377.4 |
+| C8 decode, tokens/s | 285.3–438.6 |
+| Cold prefill at 2K / 8K / 32K, seconds | 0.658 / 2.425 / 9.798 |
